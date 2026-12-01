@@ -23,9 +23,14 @@ import { computeMetrics } from "./metrics";
 import { writeUsageReport } from "./usage-report";
 import { checkUnrunnable, supervise } from "./supervisor";
 import { collect, LEARN_PROMPT } from "./sessions";
+import { listenForModelProbes, takeModelProbeHint } from "./sync";
+import { runCloudModelProbe } from "./model-service-host";
 import { medic } from "./medic";
 import { githubStarved } from "./github";
 import { sharedSecrets } from "./secrets";
+import type { ModelService } from "../cloud/src/model-services";
+import { getModelServiceCredential, readModelServiceManifest } from "./model-service-host";
+import { modelFailure, serviceFor, serviceModel, taskServiceCli } from "./model-runtime";
 import { doctor, visual } from "./visual";
 import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, handleOwnerMessage, mediaDays, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, setUpdateFleet, onSettingsSaved, startServer, status as hubStatus } from "./server";
 import { addFollowUp, reopenTask, routeWithoutModel, type BrainOut, ClaudeModel, FallbackModel, systemPrompt, dataActs, localStore, logBrain, think } from "./brain";
@@ -206,9 +211,22 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   const wanted = allowedClis(meta, cfg);
   const installed = (c: string) => !!Bun.which(c);
   const crossOk = failoverAllowed(meta, cfg);
-  await sharedSecrets(cfg); // shared Claude keys decide which accounts exist
-  const first = pickAccount(cfg, wanted.filter(installed)) ?? failoverAccount(cfg, null, wanted, installed, crossOk);
   const agent = meta.agent || "lead";
+  const purpose = `member:${agent}`;
+  const manifest = readModelServiceManifest(cfg);
+  const serviceId = meta.model_service || manifest.bindings[purpose];
+  let service: ModelService | undefined;
+  let serviceCli = "";
+  if (serviceId) {
+    try {
+      service = serviceFor(manifest, purpose, serviceId);
+      serviceCli = taskServiceCli(service!);
+      if (!installed(serviceCli)) serviceCli = "";
+    } catch { /* the run below records a configuration failure */ }
+    meta.model_service = serviceId;
+  } else await sharedSecrets(cfg); // shared Claude keys decide which legacy accounts exist
+  const first = serviceId ? { cli: serviceCli, name: serviceId, dir: "" }
+    : pickAccount(cfg, wanted.filter(installed)) ?? failoverAccount(cfg, null, wanted, installed, crossOk);
   if (!first) { // no usable account right now → put it back, don't fail it
     await locked(async () => {
       writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined }, body);
@@ -222,12 +240,17 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   const promptBody = meta.requeue_note ? `${body}\n\n> ${meta.requeue_note}\n` : body;
   let cli = acct.cli, out = "", res!: ReturnType<typeof parseResult>;
   // a repo task works in its own worktree under ~/.noop/work, never in the owner's checkout
-  const cwd = await taskWorkspace(meta, cfg, P(), (line) => journal(host, `⚠️ ${meta.id} ${line}`));
+  const cwd = serviceId && !serviceCli ? ROOT : await taskWorkspace(meta, cfg, P(), (line) => journal(host, `⚠️ ${meta.id} ${line}`));
   const promptMeta = { ...meta, workspace: cwd };
   for (let hop = 0; ; hop++) { // quota / login trouble: switch account or CLI on this host instead of waiting it out
     cli = acct.cli;
-    const model = cfg.clis?.[cli]?.model ?? (cli === "claude" ? "claude-opus-5-5" : "default");
+    if (serviceId && !serviceCli) {
+      res = { status: "failed", summary: L("The bound model service or its required CLI is unavailable.", "绑定的模型服务或所需 CLI 不可用，请检查模型服务设置。") };
+      break;
+    }
+    const model = service?.model ?? cfg.clis?.[cli]?.model ?? (cli === "claude" ? "claude-opus-5-5" : "default");
     meta.cli_used = cli; meta.model = model; meta.account = acct.name;
+    if (service) meta.model_service_name = service.name;
     await locked(async () => {
       if (existsSync(path)) writeDoc(path, meta, body); // the app shows which model runs it
       journal(host, `▶ ${meta.id} ${agentName(agent)}/${cli}: ${meta.title}`);
@@ -242,8 +265,16 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     const workCfg = limits.checkpointMinutes
       ? { ...cfg, clis: { ...cfg.clis, timeout_minutes: limits.workMinutes } }
       : cfg;
-    out = await runAgent(cli, buildPrompt(promptMeta, promptBody, cfg, b.note, limits), cwd, workCfg, log, !!meta.gate_override,
-      { ...b.env, ...accountEnv(acct) });
+    const env = service ? b.env : { ...b.env, ...accountEnv(acct) };
+    const execute = (prompt: string, runCfg: Cfg, file: string) => runAgent(cli, prompt, cwd, runCfg, file, !!meta.gate_override,
+      env, true, service, (model) => { meta.model_reported = model; });
+    try {
+      out = await execute(buildPrompt(promptMeta, promptBody, cfg, b.note, limits), workCfg, log);
+    } catch (error) {
+      if (!service) throw error;
+      res = { status: "failed", summary: modelFailure(error) };
+      break;
+    }
     if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // the owner cancelled it while it ran
     if (out.includes(RUN_LIMIT)) {
       const partial = parseResult(out.slice(0, out.indexOf(RUN_LIMIT)));
@@ -275,8 +306,14 @@ async function processTask(path: string, cfg: Cfg, host: string) {
           checkpointAt: limits.hardAt,
           hardAt: limits.hardAt,
         };
-        const checkpointOut = await runAgent(cli, buildPrompt(promptMeta, checkpointBody, checkpointCfg, b.note, checkpointLimits),
-          cwd, checkpointCfg, checkpointLog, !!meta.gate_override, { ...b.env, ...accountEnv(acct) });
+        let checkpointOut: string;
+        try {
+          checkpointOut = await execute(buildPrompt(promptMeta, checkpointBody, checkpointCfg, b.note, checkpointLimits), checkpointCfg, checkpointLog);
+        } catch (error) {
+          if (!service) throw error;
+          res = { status: "failed", summary: modelFailure(error) };
+          break;
+        }
         if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; }
         const checkpoint = parseResult(checkpointOut);
         if (checkpoint.status !== "failed" && (checkpoint.status !== "waiting" || checkpoint.wait_check)) {
@@ -307,6 +344,12 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     }
     res = parseResult(out);
     const failure = res.status === "failed" ? classify(out) : null;
+    if (service && res.status === "failed") {
+      if (failure === "auth") res.summary = L("Model service authentication failed", "模型服务鉴权失败");
+      else if (failure === "quota") res.summary = L("Model service quota exceeded", "模型服务额度已用尽");
+      else if (res.summary.startsWith("agent returned no result block")) res.summary = L("The bound model service returned no task result. See the task log.", "绑定的模型服务未返回任务结果，详情见任务日志。");
+      break;
+    }
     if (!failure) break;
     await reportFailure(acct, failure, out, cfg); // puts this account on cooldown / needs-login
     const next: typeof first | null = hop < 4 ? failoverAccount(cfg, acct, wanted, installed, crossOk) : null;
@@ -394,7 +437,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     // every other finished task (routines, follow-ups, sub-steps) → a quiet result line in the team channel, no push
     else if (res.status === "done")
       void notify(`${meta.title}\n${res.summary}`, cfg, { kind: "system", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, quiet: true });
-    if (res.status !== "done") void track(handleFailure(meta, body, res.summary, out, cfg, host));
+    if (res.status !== "done" && !serviceId) void track(handleFailure(meta, body, res.summary, out, cfg, host));
   }
   await _commitPush(`[${host}] ${res.status} ${meta.id}: ${meta.title}`);
   });
@@ -884,12 +927,14 @@ function maybeSupervise(cfg: Cfg, host: string) {
 }
 
 export async function tick(cfg: Cfg, background = false) {
+  listenForModelProbes(hostName(cfg));
   const host = hostName(cfg);
   const primary = isPrimary(cfg, host);
   // Every host runs the checks of waits it parked (local files, Xcode); the primary also runs the rest.
   const ready = await checkWaits(Date.now(), undefined, host, primary).catch(() => new Set<string>());
-  await locked(async () => {
-    await _pull();
+  const readyToRun = await locked(async () => {
+    const synced = await _pull();
+    if (!synced && cfg.cloud?.url) return false; // wait for authoritative bindings before scheduling model work
     try { writeRules(); } catch (e) { console.error(`rules.md: ${e}`); }
     heartbeat(cfg, running, sample(cfg));
     if (primary) {
@@ -905,7 +950,11 @@ export async function tick(cfg: Cfg, background = false) {
       markWaitsReady(ready); // the primary wakes them on its next tick
     }
     await _commitPush(`[${host}] tick`);
+    return true;
   });
+  if (!readyToRun) return;
+  const probe = takeModelProbeHint();
+  if (probe) void runCloudModelProbe(cfg, probe);
   pruneMediaHourly(cfg);
   await retryLogins(cfg);
   if (primary || pendingLoginIds().size) await handleReplies(cfg, host);
@@ -929,9 +978,9 @@ export async function tick(cfg: Cfg, background = false) {
     const s = sample(cfg);
     const max = allowedParallel(s, cfg, running);
     if (running >= max) break;
-    if (!pickAccount(cfg, ["claude", "codex"].filter((c) => Bun.which(c)))) break;
+    const legacyAvailable = !!pickAccount(cfg, ["claude", "codex"].filter((c) => Bun.which(c)));
     if ((await githubStarved(cfg)).starved && list(P("tasks", "inbox"), /^T-.*\.md$/).every((p) => GH_HEAVY.has(readDoc(p).meta.agent))) break;
-    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running));
+    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), legacyAvailable);
     if (!t) break;
     const active = await claim(t, host);
     if (!active) { if (tried.has(t)) break; tried.add(t); continue; } // e.g. offline: don't spin on the same task
@@ -1040,7 +1089,6 @@ async function daemon(cfg: Cfg) {
     journal(host, `⚙️ owner changed settings: ${summary}`);
     await _commitPush(`[${host}] settings: ${summary.slice(0, 60)}`);
   }));
-  if (isPrimary(cfg, host)) startCloudBridge(cfg);
   const appendFollowUp = (tid: string, text: string) => locked(async () => {
     await _pull();
     for (const dir of ["inbox", "active", "waiting", "blocked", "done", "failed"]) {
@@ -1159,7 +1207,7 @@ async function daemon(cfg: Cfg) {
   const fallbackNames: string[] = Array.isArray(cfg.router?.fallback) ? cfg.router.fallback.map(String) : ["claude-sonnet-5-5"];
   const model = new FallbackModel([primaryModel, ...fallbackNames.map((n) => new ClaudeModel(n, routerCli, routerTimeout))],
     (from, err) => console.error(`chat brain: model ${from === 0 ? String(cfg.router?.model ?? "claude-haiku-5-5") : fallbackNames[from - 1]} failed (${err}); trying the next one`));
-  if (isPrimary(cfg, host) && Bun.which(routerCli)) primaryModel.warm(systemPrompt());
+  if (isPrimary(cfg, host) && !readModelServiceManifest(cfg).bindings.chat && Bun.which(routerCli)) primaryModel.warm(systemPrompt());
   if (isPrimary(cfg, host)) startServer(cfg, async (text, { reply, answered, sentAt, thread, channel }) => {
     const got = Date.now();
     const room = channel ? channels().find((c) => c.slug === channel) : undefined;
@@ -1167,13 +1215,25 @@ async function daemon(cfg: Cfg) {
     chatNow = { text, chat: m.chat, reply, thread, channel: room?.slug };
     const post = (r: string, ref?: string) => appendEvent({ from: "hub", kind: "system", text: r.slice(0, 2000), ...(ref ? { ref } : {}), ...(thread ? { thread } : {}), ...(room ? { channel: room.slug } : {}) });
     let out: BrainOut;
+    let useBound = true;
     try {
-      out = await think(m, store, model, post);
+      const bound = serviceFor(readModelServiceManifest(cfg), "chat");
+      useBound = !!bound;
+      const selected = bound ? serviceModel(() => getModelServiceCredential(cfg, bound), routerTimeout) : model;
+      out = await think(m, store, selected, post);
       // out of rounds with no reply and nothing done (only lookups): the message would vanish, so it becomes work
       if (!out.reply && out.rounds >= 4 && !out.calls.some((c) => isWrite(c.tool) && c.ok)) throw new Error("no answer");
     } catch (err) {
       // no model (CLI missing, logged out, quota, timeout): the message still becomes work, never lost, never guessed onto some
       // other task. The owner is told where it went; the reason goes to the journal and brain.jsonl (stderr is not visible)
+      if (useBound) {
+        const reason = modelFailure(err);
+        const note = L(`The selected chat model could not answer (${reason}). Check the model service in Settings.`,
+          `所选聊天模型未能回复（${reason}）。请检查设置中的模型服务。`);
+        post(note);
+        logBrain(m, { reply: note, calls: [], rounds: 0, ms: { model: [], total: Date.now() - got } }, got);
+        return;
+      }
       console.error(`chat brain: ${err}`);
       const routed = await routeWithoutModel(store, { text, reply, why: err });
       post(routed.note, routed.id);
@@ -1200,6 +1260,7 @@ async function daemon(cfg: Cfg) {
     }
     await _commitPush(`[${host}] recover`);
   });
+  if (isPrimary(cfg, host)) startCloudBridge(cfg); // inbox messages now see the recovered mirror and the registered chat handler
   // a worker host must not sleep while the daemon runs; the result is in the start line so every host's state is visible
   let awake = await stayAwake();
   const awakeNote = "how" in awake ? `awake: ${awake.how}` : L(`⚠️ cannot keep this host awake: ${awake.error}`, `⚠️ 无法阻止本机睡眠：${awake.error}`);

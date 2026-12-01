@@ -11,6 +11,9 @@ import { channelPrompt } from "./channels";
 import { claudeMcpConfig, codexMcpLaunch, mcpServers, usableMcp, withOAuth } from "../app/mcp-servers";
 import { accountEnv, claudeAuthArgs, onAccounts } from "./accounts";
 import { sharedSecrets } from "./secrets";
+import { type ModelService } from "../cloud/src/model-services";
+import { getModelServiceCredential, readModelServiceManifest } from "./model-service-host";
+import { modelFailure, serviceFor, serviceModel, taskServiceCli, taskServiceLaunch } from "./model-runtime";
 
 export type Result = {
   status: "done" | "needs_decision" | "failed" | "delegated" | "waiting";
@@ -258,9 +261,16 @@ export async function mcpLaunch(cli: string, cfg: Cfg, secrets?: Record<string, 
 
 /** `retryEmpty` is internal: an empty completion gets exactly one rerun (see the end of the function). */
 export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cfg, logFile: string, gateOverride = false,
-  extraEnv: Record<string, string> = {}, retryEmpty = true): Promise<string> {
+  extraEnv: Record<string, string> = {}, retryEmpty = true, service?: ModelService, reportModel?: (model: string) => void): Promise<string> {
+  if (service && (taskServiceCli(service) !== cli || Array.isArray(cfg.clis?.[cli]?.command))) {
+    throw new Error("The CLI command is incompatible with this model service");
+  }
+  const credential = service ? await getModelServiceCredential(cfg, service) : undefined;
+  const binding = credential ? taskServiceLaunch(credential) : undefined;
+  const redact = (text: string) => credential ? text.replaceAll(credential.apiKey, "[redacted]") : text;
+  if (service) cfg = { ...cfg, clis: { ...cfg.clis, [cli]: { ...cfg.clis?.[cli], model: service.model } } };
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
-  const cmd = cliCommand(cli, cfg, gateOverride, [...mcp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]);
+  const cmd = cliCommand(cli, cfg, gateOverride, [...mcp.args, ...(binding?.args ?? (cli === "claude" ? claudeAuthArgs(extraEnv) : []))]);
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
   const stallMs = (cfg.clis?.stall_minutes ?? 20) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
@@ -269,7 +279,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   const proc = Bun.spawn(cmd, {
     cwd: existsSync(dir) ? dir : ROOT, stdin: new Blob([prompt]), stdout: "pipe", stderr: "pipe",
     // Claude -p stops background subagents 10 min after the last turn; our own run limit bounds the run instead
-    env: { ...process.env, CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: "0", ...mcp.env, ...extraEnv, HUB_DATA: ROOT },
+    env: { ...process.env, CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: "0", ...mcp.env, ...extraEnv, ...binding?.env, HUB_DATA: ROOT },
   });
   if (mcp.file) void proc.exited.finally(() => { try { rmSync(mcp.file!, { force: true }); } catch {} });
   const tid = logFile.split("/").pop()!.match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1];
@@ -289,8 +299,16 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   touch();
   const onLine = (line: string) => {
     let e: any;
-    try { e = JSON.parse(line); } catch { return; }
+    try { e = JSON.parse(redact(line)); } catch { return; }
     if (codexJson) {
+      // A disconnect can follow a completed shell command (or another tool) before the assistant writes text.
+      // Count the event before considering a retry so it cannot replay external effects.
+      if (service && (e.type === "item.started" || e.type === "item.completed")) {
+        if (e.item?.type && !["agent_message", "reasoning", "plan"].includes(e.item.type)) {
+          if (e.type === "item.started" || !act.steps) act.steps++;
+          act.step = String(e.item.type);
+        }
+      }
       const text = codexMessage(e);
       if (text !== undefined) assistantText += text + "\n\n";
       // quota/auth walls arrive here, not as assistant text. Keep them out of assistantText so an
@@ -301,7 +319,10 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
     }
     if (e.type === "system" && e.subtype === "init" && e.model) act.model = String(e.model);
     if (e.type === "assistant") {
-      if (e.message?.model && !e.parent_tool_use_id) act.model = String(e.message.model);
+      if (e.message?.model && !e.parent_tool_use_id) {
+        act.model = String(e.message.model);
+        reportModel?.(act.model);
+      }
       for (const c of e.message?.content ?? []) {
         if (c.type === "tool_use") { inFlight.set(c.id, c.name); act.step = toolStep(c.name, c.input); act.steps++; }
         else if (c.type === "text" && !e.parent_tool_use_id) assistantText += c.text;
@@ -318,7 +339,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   // the log exists from the start and grows with stdout, so a long or killed run still leaves its transcript;
   // a failed write only loses that early copy, the full log is written again at exit
   const logPart = (s: string, append = true) => {
-    try { (append ? appendFileSync : writeFileSync)(logFile, s); } catch {}
+    try { (append ? appendFileSync : writeFileSync)(logFile, redact(s)); } catch {}
   };
   logPart(`$ ${cmd.join(" ")}\n\n`, false);
   const read = async (stream: ReadableStream<Uint8Array>, lines: boolean, log = false) => {
@@ -348,7 +369,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
     const slow = [...inFlight.values()].some((n) => /^(Task|Agent)$/.test(n));
     if (!slow && Date.now() - act.at > stallMs) { stalled = true; proc.kill(); }
   }, 30_000);
-  const [raw, err] = await Promise.all([read(proc.stdout, json, true), read(proc.stderr, false)]);
+  const [raw, err] = (await Promise.all([read(proc.stdout, json, true), read(proc.stderr, false)])).map(redact);
   const code = await proc.exited;
   clearTimeout(timer);
   clearInterval(watch);
@@ -371,7 +392,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   const unreachable = nothingRan && !!code && UNREACHABLE.test(`${out}\n${err}`);
   if (retryEmpty && nothingRan && (unreachable || (!out.trim() && !code))) {
     const first = readFileSync(logFile, "utf8");
-    const again = await runAgent(cli, prompt, cwd, cfg, logFile, gateOverride, extraEnv, false);
+    const again = await runAgent(cli, prompt, cwd, cfg, logFile, gateOverride, extraEnv, false, service, reportModel);
     const why = unreachable ? "an unreachable API" : "an empty response";
     writeFileSync(logFile, `${first}\n\n[retried after ${why}]\n${readFileSync(logFile, "utf8")}`); // keep both attempts
     return again;
@@ -450,8 +471,31 @@ function repairJson(json: string): string {
  * `[router] cli/model` in config.toml puts one first; the others are fallbacks when its CLI is missing or fails. */
 const ROUTERS = [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }];
 
+/** null means the bound service failed. Only an absent binding permits the legacy CLI path. */
+async function boundAsk(purpose: "judge" | "router", prompt: string, cfg: Cfg, logFile: string): Promise<{ result: unknown } | undefined> {
+  let diagnostic = "Invalid model response";
+  try {
+    const service = serviceFor(readModelServiceManifest(cfg), purpose);
+    if (!service) return;
+    const timeout = purpose === "judge" ? (cfg.judge?.timeout_minutes ?? 10) * 60_000 : (cfg.router?.timeout_seconds ?? 45) * 1000;
+    const model = serviceModel(() => getModelServiceCredential(cfg, service), timeout);
+    const conversation = await model.open("Respond with the requested JSON object.");
+    try {
+      const out = (await conversation.send(prompt)).trim();
+      const body = out.match(/^```(?:json)?\s*([\s\S]+?)\s*```$/i)?.[1] ?? out;
+      const value = JSON.parse(body);
+      if (value && typeof value === "object" && !Array.isArray(value)) return { result: value };
+    } finally { conversation.close(); }
+  } catch (error) { diagnostic = modelFailure(error); }
+  mkdirSync(P("logs", "runs"), { recursive: true });
+  writeFileSync(logFile, `Model service (${purpose}): ${diagnostic}\n`);
+  return { result: null };
+}
+
 /** One quick structured call for routing (the fastest model available); null when none answered. */
 export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
+  const bound = await boundAsk("router", prompt, cfg, logFile);
+  if (bound) return bound.result;
   const own = cfg.router?.cli ? [{ cli: String(cfg.router.cli), model: String(cfg.router.model ?? "") }] : [];
   for (const r of [...own, ...ROUTERS.filter((x) => x.cli !== own[0]?.cli)]) {
     if (!Bun.which(r.cli)) continue;
@@ -475,6 +519,8 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promi
  * default login stayed on a cooldown that tasks failed over from (claude/default → claude/api), so every judge call
  * returned nothing and each card reached the owner as a judge "error" (D-J0079 onward, 2026-11-27). */
 export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
+  const bound = await boundAsk("judge", prompt, cfg, logFile);
+  if (bound) return bound.result;
   const cli = cfg.judge?.cli ?? "claude";
   let log = "";
   const result = await onAccounts(cfg, cli, async (a) => {

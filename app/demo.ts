@@ -3,6 +3,7 @@
 // the device, so it serves App Store review, screenshots and UI work without anyone's real server.
 // `scripts/demo-server.ts` serves the same hub over HTTP and WebSocket for local development of the real network path.
 import { L } from "./i18n";
+import { demoModelServices } from "./model-service-demo";
 import type { HubEvent, Status, TaskInfo, SettingsView } from "./hub";
 import type { Channel } from "./channels";
 
@@ -37,6 +38,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
   const channels: { slug: string; name: string; goal: string; created: string; archived: boolean }[] = [];
   const files = new Map<string, { content: string; updated: string }>();
   const docs = new Map<string, string>();
+  const modelServices = demoModelServices();
   let demoSecrets: { name: string; updated: string }[] = [];
   const DEMO_IP = "203.0.113.7";
   let demoAllowList: string[] = [];
@@ -239,6 +241,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
     }));
     const q = (k: string) => params.get(k) ?? "";
     const b = (body ?? {}) as Record<string, unknown>;
+    if (p === "/api/model-services" || p.startsWith("/api/model-services/")) return modelServices(method, p, b, status().hosts.map((h) => h.host));
     if (p.startsWith("/media/")) {
       const doc = docs.get(p);
       return doc ? { status: 200, data: null, text: doc } : notFound;

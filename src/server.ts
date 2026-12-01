@@ -17,6 +17,7 @@ import { basename, dirname, join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { type AccountInfo, type AuthMode, AUTH_FILE, accountsInfo, validMode } from "./accounts";
 import { cliCommand, startModel } from "./runner";
+import { localModelProbe } from "./model-service-host";
 import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
@@ -26,6 +27,7 @@ import { channels, updateChannel } from "./channels";
 import { localStore } from "./brain";
 import { ensureWebClient } from "./webclient";
 import { localSecretList, localSecretPut } from "./secrets";
+import { localModelServiceApi, restoreLocalModelManifest } from "./model-service-store";
 import { type McpServer, mcpProblem, mcpServers } from "../app/mcp-servers";
 
 export type Event = {
@@ -48,14 +50,14 @@ const sockets = new Set<Sock>();
 const STATUS_PUSH_MS = 5_000;
 let statusPushed = "";
 let statusTimer: ReturnType<typeof setInterval> | null = null;
-function pushStatus(force = false) {
+function pushStatus(force = false, modelTest?: import("../cloud/src/model-probes").ProbeResult & {testId: string}) {
   const watching = [...sockets].filter((ws) => ws.data?.status);
   if (!watching.length) {
     if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
     statusPushed = "";
     return;
   }
-  const s = JSON.stringify({ $status: status() });
+  const s = JSON.stringify({ $status: { ...status(), model_test: modelTest } });
   // A client that just connected has never seen statusPushed (the last change any client saw), so its first frame
   // must be unconditional: otherwise a second phone or a test that opens right after another watcher waits forever
   // for a change that is not coming.
@@ -185,7 +187,7 @@ export function taskView(path: string, state: string, log: string[]) {
   // queued, but no online machine can run it (a task that needs Windows while none is up): it waits for one, not for a turn
   const needs = state === "inbox" && m.parked && m.requires ? String(m.requires) : undefined;
   if (needs) state = "nohost";
-  return { id: m.id, title: m.title, agent: m.agent, host: m.claimed_by, state, needs, waiting_on: m.waiting_on, wake_at: m.wake_at, started: m.started, created: m.created, cli: m.cli_used, model: m.model,
+  return { id: m.id, title: m.title, agent: m.agent, host: m.claimed_by, state, needs, waiting_on: m.waiting_on, wake_at: m.wake_at, started: m.started, created: m.created, cli: m.cli_used, model: m.model, model_service_name: m.model_service_name, model_reported: m.model_reported,
     finished: m.finished, updated: m.finished ?? m.started ?? m.created, attempt: m.attempt, decision: m.decision, request, runs, steps };
 }
 
@@ -514,6 +516,7 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
   const s = cfg.server ?? {};
   if (s.enabled === false) return;
   if (!s.token) { console.error("server: set [server].token in config.local.toml to enable the chat API"); return; }
+  restoreLocalModelManifest(cfg);
   ownerTask = onOwnerTask;
   const auth = (req: Request) => {
     const h = req.headers.get("authorization") ?? "";
@@ -547,6 +550,7 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         const file = Bun.file(f);
         return mediaResponse(req, file, file.type, basename(f));
       }
+      if (/^\/api\/model-services\/test(?:\/|$)/.test(url.pathname)) return localModelProbe(req, url.pathname, cfg, (r) => pushStatus(true, r));
       if (url.pathname === "/api/feed") return json({ events: feed(url.searchParams.get("since") ?? undefined) });
       if (url.pathname === "/api/status") return json(status());
       if (url.pathname === "/api/files/list" && req.method === "GET") {
@@ -557,6 +561,7 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         const f = readDataFile(url.searchParams.get("path") ?? "");
         return f ? json(f) : f === null ? json({ error: "path not readable" }, 403) : json({ error: "not found" }, 404);
       }
+      if (url.pathname === "/api/model-services" || url.pathname === "/api/model-services/bindings") return localModelServiceApi(cfg, req);
       if (url.pathname === "/api/secrets" && req.method === "GET") return json({ secrets: localSecretList() });
       if (url.pathname === "/api/secrets" && req.method === "PUT") {
         const b = (await req.json().catch(() => ({}))) as { name?: unknown; value?: unknown };

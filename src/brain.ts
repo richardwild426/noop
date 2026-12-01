@@ -1,18 +1,17 @@
 // Chat brain: the owner's main channel, ChatGPT-style. Every owner message that isn't a bare decision answer ("D-0012 A")
-// goes to a fast model (Claude Haiku via the local `claude` CLI, on the primary daemon) that runs a short agent loop over
+// goes to the selected chat model (the local Claude CLI by default). The primary runs a short agent loop over
 // noop's own tools (cloud/src/tools.ts — the same tools the MCP server offers): it can answer directly, look things up,
 // create/amend/cancel/reprioritise/reassign tasks, answer decisions and write memory. No canned replies: when it has
 // nothing useful to say it posts nothing.
 //
-// Credential locality: the model runs here, under the owner's own `claude` login. The Cloudflare Worker never sees it:
-// owner messages reach this daemon over the existing owner→fleet inbox (long-polled, so within milliseconds), and the
-// reply goes back as a normal feed event.
+// Owner messages reach the primary over the fleet inbox. Model requests are made on that host;
+// the reply goes back as a normal feed event.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { type Account, accountEnv, accounts, claudeAuthArgs, classify, reportFailure, usable } from "./accounts";
 import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
-import { DATA, HOME_DIR, L, P, loadConfig, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
+import { DATA, HOME_DIR, L, P, loadConfig, _commitPush, _pull, journal, localTimeZone, locked, memberServiceFields, now, readDoc, today, writeDoc } from "./core";
 import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecisions, listRoutines, listTasks, similarOpenTasks, editMemoryEntry, runTool, toolsFor, writeOp } from "../cloud/src/tools";
 
 // ---------------------------------------------------------------- the local tool store (the data repo on this machine)
@@ -83,7 +82,8 @@ export function dataActs(host: string, io = { pull: _pull, push: _commitPush }):
       const f = findTask(op.id, ["inbox", "waiting", "blocked"]);
       if (!f) return { ok: false, error: `${op.id} is not queued, waiting or blocked` };
       const { meta, body } = readDoc(f);
-      writeDoc(f, { ...meta, agent: op.agent }, `${body}\n\n## Reassigned ${now()}\nThe owner gave this task to ${op.agent} (was ${meta.agent ?? "?"}).\n`);
+      const binding = meta.agent === op.agent ? {} : memberServiceFields(op.agent, meta.requires ?? "");
+      writeDoc(f, { ...meta, ...binding, agent: op.agent }, `${body}\n\n## Reassigned ${now()}\nThe owner gave this task to ${op.agent} (was ${meta.agent ?? "?"}).\n`);
       journal(host, `🔀 ${op.id} reassigned ${meta.agent ?? "?"} → ${op.agent} (owner chat)`);
       await push(`[${host}] reassign ${op.id} ${op.agent}`);
       return { ok: true, id: op.id, agent: op.agent };

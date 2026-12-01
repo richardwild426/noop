@@ -19,7 +19,7 @@
 - Commits are compare-and-swap per path (`base_version`). A 409 means another host won; task claims rely on this, so exactly one host claims a task.
 - Every file version is kept in `history` (90 days / 20k rows, latest per path always kept) and can be reverted — this is how self-evolution edits are audited and undone.
 - The primary mirrors chat events to the Worker and long-polls its inbox (`GET /api/host/inbox?wait=25`: the Worker holds the request until something arrives) for the owner's messages, settings and MCP writes (`src/cloud.ts`).
-- Chat brain (`src/brain.ts`): every owner message that isn't a bare `D-0012 A` goes to a fast model (Claude Haiku via the local `claude` CLI, a pre-spawned warm process) that runs a short agent loop over Noop's tools (`cloud/src/tools.ts`, shared with the MCP server): answer, look up, create/amend/cancel/reprioritise/reassign tasks, answer decisions, remember, edit or delete memories. The owner's model login stays on the primary; only the message and the reply cross the Worker. Latency per message: `~/.noop/brain.jsonl`.
+- The chat brain (`src/brain.ts`) handles the owner's messages through Noop's tools (`cloud/src/tools.ts`, shared with the MCP server). It can query state, manage tasks, answer decisions and edit memories. A bare decision reply such as `D-0012 A` takes a direct path. The default chat model uses a warm local Claude CLI process. Binding a model service to chat runs the same tool loop through the host's HTTP adapter. The owner manages BYOK credentials in the hub, and trusted hosts fetch them by service ID and revision. Hosts send inference requests and connection tests directly to the selected provider. Per-message latency is recorded in `~/.noop/brain.jsonl`.
 
 ## Layout
 
@@ -33,6 +33,8 @@
 | `src/decisions.ts`, `src/autonomy.ts` | the judge, proposals, graduated autonomy |
 | `src/gates.ts`, `src/github.ts` | hard gates, GitHub quota etiquette |
 | `src/accounts.ts` | multiple AI accounts, quota cooldown, remote login links |
+| `cloud/src/model-service-storage.ts`, `src/model-service-store.ts` | public catalog and encrypted versioned keys for the cloud and local hubs |
+| `src/model-service-host.ts`, `src/model-runtime.ts` | host credential lookup, connection tests, protocol adapters and per-run CLI provider configuration |
 | `src/resources.ts` | resource governor and disk cleanup |
 | `src/notify.ts`, `src/server.ts`, `src/cloud.ts` | events, local API, Worker bridge and deploy |
 | `src/medic.ts` | AI self-repair for install/update/daemon failures |
@@ -53,6 +55,10 @@ Auth: the machine token (hosts) or an owner session from email login (clients). 
 | `POST /api/auth/start`, `/verify`, `/logout` | public / session | email one-time code login |
 | `GET /api/feed`, `WS /api/stream`, `POST /api/messages` | session | chat timeline |
 | `GET /api/status`, `GET/PUT /api/settings` | session | dashboard, UI-adjustable settings |
+| `GET/PUT/DELETE /api/model-services`, `PUT /api/model-services/bindings` | owner | manage services and assign them to individual purposes |
+| `POST /api/model-services/test`, `GET /api/model-services/test/:id` | owner | request a connection test on a chosen host and read the result |
+| `GET /api/host/model-services`, `GET /api/host/model-services/:id?revision=N` | machine | load the public catalog or fetch one version of a service credential |
+| `POST/PUT /api/host/model-tests/:id` | machine | claim a connection test and report its result |
 | `POST /api/media`, `GET /media/<id>` | both | screenshots and recordings |
 | `/api/push/*` | session | Web Push subscribe / test / answer from a notification |
 | `/api/files/changes`, `/commit` | machine | file sync |

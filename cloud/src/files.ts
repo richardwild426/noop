@@ -33,6 +33,8 @@ export { latestOnly };
 const LATEST_ONLY_SQL = `(path LIKE 'journal/%' OR path LIKE 'logs/%' OR path LIKE 'fleet/%' OR path IN ('memory/lessons.md', 'memory/judge-feedback.md'))`;
 
 import { TARGET, latestOnly } from "./budget";
+import { parseDoc } from "./tools";
+import { type ModelServiceManifest, MODEL_SERVICES_FILE } from "./model-services";
 
 const json = (d: unknown, status = 200) => Response.json(d, { status });
 
@@ -105,6 +107,14 @@ function applyCas(sql: FilesSql, items: Prepared[], actor: string, msg: string):
   setRev(sql, rev);
   pruneHistory(sql, Date.now(), sql.databaseSize ?? 0);
   return json({ rev, files: out });
+}
+
+/** The model service management transaction is the sole writer of the public
+ * manifest. Reuse the normal file version, digest and revision machinery. */
+export function publishModelServices(sql: FilesSql, data: Uint8Array, hash: string) {
+  const path = MODEL_SERVICES_FILE;
+  const response = applyCas(sql, [{ path, base: liveVersion(rowOf(sql, path)), content: data, hash }], "owner", "model services");
+  if (!response.ok) throw new Error("model service manifest conflict");
 }
 
 export function pruneHistory(sql: FilesSql, now = Date.now(), dbBytes = 0) {
@@ -185,6 +195,7 @@ export async function handleFiles(sql: FilesSql, req: Request, url: URL, actor: 
     const items: Prepared[] = [];
     for (const c of changes) {
       if (!validPath(c?.path)) return json({ error: `invalid path: ${String(c?.path).slice(0, 200)}` }, 400);
+      if (c.path === MODEL_SERVICES_FILE) return json({ error: "managed model service manifest" }, 403);
       if (seen.has(c.path)) return json({ error: `duplicate path: ${c.path}` }, 400);
       seen.add(c.path);
       const base = Number(c.base_version);
@@ -195,6 +206,20 @@ export async function handleFiles(sql: FilesSql, req: Request, url: URL, actor: 
       try { content = b64dec(c.content); } catch { return json({ error: `content is not base64: ${c.path}` }, 400); }
       if (content.length > MAX_FILE) return json({ error: `file too large: ${c.path} is ${content.length} bytes (max ${MAX_FILE}); keep large artifacts outside the data folder` }, 413);
       items.push({ path: c.path, base, content, hash: await sha256hex(content) });
+    }
+    // A daemon predating BYOK can still try to claim an old, unstamped task for a
+    // newly bound member. Check the binding at the same instant as the claim CAS.
+    const claims = items.filter(it => it.base === 0 && it.content && /^tasks\/active\/T-[^/]+\.md$/.test(it.path));
+    if (claims.length) {
+      const row = sql.exec("SELECT version, content FROM files WHERE path=? AND deleted=0", MODEL_SERVICES_FILE).toArray()[0];
+      const manifest: ModelServiceManifest | undefined = row && JSON.parse(new TextDecoder().decode(bytes(row.content)));
+      for (const claim of claims) {
+        const { meta } = parseDoc(new TextDecoder().decode(claim.content!));
+        const bound = manifest?.bindings["member:" + (meta.agent || "lead")];
+        if ((meta.model_service || bound) && (!meta.model_service || !meta.host_caps?.split(",").includes("byok-v1") || b.modelServicesVersion !== row?.version)) {
+          return json({error:"Sync model service bindings on a compatible host before claiming"}, 412);
+        }
+      }
     }
     return applyCas(sql, items, actor, String(b.msg ?? "").slice(0, 500));
   }
@@ -218,6 +243,7 @@ export async function handleFiles(sql: FilesSql, req: Request, url: URL, actor: 
 
   if (p === "/api/files/revert" && req.method === "POST") {
     const b = await body(req);
+    if (b?.path === MODEL_SERVICES_FILE) return json({ error: "managed model service manifest" }, 403);
     if (!validPath(b?.path) || !Number.isInteger(b?.version)) return json({ error: "{path, version} required" }, 400);
     const h = sql.exec("SELECT content, hash FROM history WHERE path = ? AND version = ? ORDER BY seq DESC LIMIT 1", b.path, b.version).toArray()[0];
     if (!h) return json({ error: `no history for ${b.path} v${b.version} (pruned or never existed)` }, 404);

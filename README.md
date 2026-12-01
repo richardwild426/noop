@@ -11,7 +11,7 @@ Noop runs a small team of Claude Code and Codex agents on your own computers. Th
 - **Works for you, not with you** — give it a goal in one sentence; it breaks the work down, runs it in parallel and comes back with results.
 - **Learns how you decide** — starts cautious, asks more early on, and takes over more as it proves it decides like you.
 - **Quiet** — no noise, no raw errors. You hear about results and decisions, nothing else.
-- **Yours** — runs on your machines and your own free Cloudflare account. No shared service, no one else's server; the only outside calls are anonymous usage statistics ([details](#usage-statistics)).
+- **Yours** — runs on your machines and your own free Cloudflare account. No shared service, no one else's server; your machines contact the model services you select. See [usage statistics](#usage-statistics) for the anonymous counters.
 
 **If this helps you, please [sponsor me](https://github.com/sponsors/huacnlee).**
 
@@ -80,6 +80,22 @@ From v0.1.5 the desktop apps update themselves: when a new version has downloade
 Open your Noop address on any device and sign in with a code sent to your email. On your phone, add it to the home screen and turn on notifications.
 
 Then just talk to it. When it needs you, you'll get a notification with the choices; answer right there.
+
+### Use your own model service
+
+Open **Team settings → Model services → Add service** on the desktop or the web, or **Settings → Model services** on your phone. Enter the protocol, Base URL, model ID, and API key. Check the request URL shown in the editor. The key is write-only. Saving a service leaves the current model choices in effect.
+
+Open the saved service, select an execution host, and choose **Test connection**. The host sends a short inference request, which the provider may bill. Under **Use for** choose the service for main chat, task planning, decision review, or an individual member. Choose **Existing configuration** to use that purpose's original accounts again. Bound calls stay with the selected provider if it fails.
+
+| Provider protocol | Main chat, planning, decision review | Member workspace tasks |
+| --- | --- | --- |
+| Anthropic Messages | Supported | Requires a Claude Code compatible gateway and Claude Code on the execution host |
+| OpenAI Responses | Supported | Requires a Codex compatible gateway and Codex on the execution host |
+| OpenAI Chat Completions | Supported | Unavailable with this protocol |
+
+An HTTP connection test checks the selected endpoint and model. Workspace tasks additionally require streaming and tool support in the gateway. Use HTTPS for remote endpoints. A loopback HTTP URL points to the **execution host**. For a Cloudflare-backed installation, manage services using the cloud hub and update the primary before enabling bindings.
+
+Keys are encrypted in your own hub. Trusted fleet machines retrieve the key for the service they use. Model requests go directly from the execution host to the provider. Changing the destination or protocol requires entering a key again. To remove a service, clear its usage bindings first.
 
 ## Usage statistics
 

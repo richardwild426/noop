@@ -2,6 +2,8 @@
 // Design: the NSH gallery's (~/work/nsh/examples/gallery): its theme tokens (theme.json is the
 // gallery's), its shared UI layer (nsh-gallery-ui: palette, icons, tooltips, scroll bars), its
 // sidebar + toolbar layout; sized up for reading a chat all day (16 pt text, 40 pt controls).
+import { modelServiceEndpoint, previewModelServiceEndpoint, modelServiceSupports, normalizeModelServiceBase, type ModelService, type ModelServiceManifest, type ModelServiceProtocol } from "../cloud/src/model-services";
+import { modelTestError } from "./model-service-errors";
 import { composerBeam } from "./ui/composer-beam";
 import { ReaderSheet } from "./ui/reader-sheet";
 import { L, lang, LANG_KEY, LANGS } from "./i18n";
@@ -300,6 +302,7 @@ function createHub(cfg: Config) {
   const events = signal<HubEvent[]>([]);
   const status = signal<Status | null>(null);
   const conn = signal<Conn>("connecting");
+  const socketLive = signal(false);
   const blockedIp = signal("");
   const loaded = signal(false);
   const headers = { Authorization: `Bearer ${cfg.token}`, "Content-Type": "application/json" };
@@ -347,6 +350,7 @@ function createHub(cfg: Config) {
     ws.onopen = () => {
       failures = 0;
       lastFrame = Date.now();
+      socketLive.set(true);
       conn.set("live");
       loadStatus(); // whatever changed while disconnected; from here on the hub pushes it
     };
@@ -364,6 +368,7 @@ function createHub(cfg: Config) {
     ws.onclose = () => {
       if (disposed || ws !== socket) return; // a socket replaced by `revive` already reconnected
       socket = null;
+      socketLive.set(false);
       if (++failures >= OFFLINE_AFTER && untracked(conn) !== "unauthorized" && untracked(conn) !== "blocked") conn.set("offline");
       clearTimeout(retry);
       retry = setTimeout(async () => {
@@ -434,6 +439,7 @@ function createHub(cfg: Config) {
   function revive() {
     const dead = socket;
     socket = null;
+    socketLive.set(false);
     try { dead?.close(); } catch { /* already gone */ }
     clearTimeout(retry);
     void loadFeed().then(stream);
@@ -470,7 +476,7 @@ function createHub(cfg: Config) {
     clearTimeout(retry);
     socket?.close();
   };
-  return { events, status, conn, blockedIp, loaded, send, settings, api, logout, dispose, cfg };
+  return { events, status, conn, socketLive, blockedIp, loaded, send, settings, api, logout, dispose, cfg };
 }
 type Hub = ReturnType<typeof createHub>;
 
@@ -1978,11 +1984,17 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
           <PageHeader testID="task-head">
             <Text style={{ userSelect: "text", fontSize: 20, fontWeight: "600", color: colors.text }}>{t()!.title}</Text>
             <Text style={{ fontSize: 14, color: colors.muted }}>
-              {[displayName(t()!.agent), t()!.host, t()!.activity?.model ?? t()!.model ?? t()!.cli,
+              {[displayName(t()!.agent), t()!.host, t()!.model_service_name ? t()!.cli : t()!.activity?.model ?? t()!.model ?? t()!.cli,
                 t()!.started ? L(`Started ${clock(t()!.started!)}`, `${clock(t()!.started!)} 开始`) : "",
                 t()!.state === "active" ? L(`Running for ${since(t()!.started)}`, `已运行 ${since(t()!.started)}`) : t()!.finished ? L(`Took ${since(t()!.started, t()!.finished)}`, `用时 ${since(t()!.started, t()!.finished)}`) : "",
                 Number(t()!.attempt ?? 1) > 1 ? L(`Attempt ${t()!.attempt}`, `第 ${t()!.attempt} 次`) : ""].filter(Boolean).join(" · ")}
             </Text>
+            <If when={t()!.model_service_name}>
+              <Text testID="task-model-service" style={{ fontSize: 13, color: colors.muted }}>
+                {[t()!.model_service_name, t()!.model ? L(`Requested: ${t()!.model}`, `请求模型：${t()!.model}`) : "",
+                  t()!.model_reported ? L(`Reported: ${t()!.model_reported}`, `服务返回：${t()!.model_reported}`) : ""].filter(Boolean).join(" · ")}
+              </Text>
+            </If>
           </PageHeader>
           <If when={t()!.state === "active" ? activityLine(t()!.activity) : null}>
             {(a) => (
@@ -2922,7 +2934,7 @@ const cliDetail = (c: string[]) => {
 type DropdownOption = { id: string; label: string; detail?: string; testID?: string };
 
 /** A labelled value that opens a menu of its choices (each with a line saying what it means). */
-function Dropdown(props: { label: string; value: string; options: DropdownOption[]; selected: string; onPick: (id: string) => void; testID?: string }) {
+function Dropdown(props: { label: string; hideLabel?: boolean; value: string; options: DropdownOption[]; selected: string; onPick: (id: string) => void; testID?: string }) {
   return (
     <Menu
       align="end"
@@ -2937,7 +2949,7 @@ function Dropdown(props: { label: string; value: string; options: DropdownOption
           hoverStyle={hovered()}
           style={{ flexDirection: "row", alignItems: "center", gap: 6, height: 34, paddingLeft: 11, paddingRight: 9, borderRadius: radius.control, borderCurve: "continuous", borderWidth: 1, borderColor: surfaceEdge(), backgroundColor: colors.surface }}
         >
-          <Text style={{ fontSize: 13, color: colors.faint }}>{props.label}</Text>
+          <If when={!props.hideLabel}><Text style={{ fontSize: 13, color: colors.faint }}>{props.label}</Text></If>
           <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text }}>{props.value}</Text>
           <Icon name="chevron-down" size={12} tint={colors.muted} />
         </View>
@@ -3233,6 +3245,7 @@ function createSettings(hub: Hub) {
     }
   }
   // the command being added in 常用指令 (kept here: the settings page may be laid out again while typing)
+  const serviceTestResults = signal<Record<string, ServiceTest>>({});
   /** The command editor: `editing` is undefined when closed, "" for a new command, else the name being edited. */
   const commandDraft = { name: signal(""), text: signal(""), editing: signal<string | undefined>(undefined), note: signal("") };
   /** The section the wide settings page shows (its sidebar picks it). */
@@ -3279,7 +3292,7 @@ function createSettings(hub: Hub) {
     const r = await hub.api("DELETE", `/api/mcp-oauth?name=${encodeURIComponent(name)}`);
     if (r.ok && Array.isArray(r.data.servers)) { oauth.set(r.data.servers as never); toast.show(L("Signed out", "已退出登录")); }
   };
-  return { view, error, toast, saving, load, save, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut };
+  return { view, error, toast, saving, load, save, serviceTestResults, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut };
 }
 type Settings = ReturnType<typeof createSettings>;
 
@@ -3292,6 +3305,7 @@ const SETTINGS_TABS = () => [
   ["commands", L("Commands", "常用指令"), "terminal"],
   ["mcp", "MCP", "components"],
   ["claude", "Claude", "lock"],
+  ["models", L("Model services", "模型服务"), "layers"],
   ["storage", L("Storage", "存储"), "photos"],
   ["version", L("Version", "版本"), "github"],
   ["rules", L("Rules & memory", "规则与记忆"), "scroll"],
@@ -3455,6 +3469,7 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
           <McpRows settings={props.settings} />
         </Group>
         </If>
+        <If when={on("models")}><ModelServices hub={props.hub} settings={props.settings} /></If>
         <If when={on("claude")}>
         <Group title="Claude" hint={CLAUDE_HINT()}>
           <ClaudeKeyRows settings={props.settings} editor />
@@ -3698,7 +3713,280 @@ const MCP_HINT = () => L(
   "Tools every agent on every machine can use. A remote server that uses OAuth: Sign in once here. Never paste a key into a server: add it under Keys below and write ${NAME} where it goes.",
   "所有机器上的每个成员都能用的工具。用 OAuth 的远程服务，在这里登录一次即可。不要把密钥直接填进服务：在下方「密钥」里添加，再在需要的位置写 ${NAME}。",
 );
-/** Shared keys the task runner reads itself (src/accounts.ts), shown as their own section rather than as MCP keys. */
+const servicePath = "/api/model-services";
+const modelProtocols: Record<ModelServiceProtocol, string> = {
+  responses: "OpenAI Responses", "chat-completions": "OpenAI Chat Completions", anthropic: "Anthropic Messages",
+};
+type ServiceTest = { state: "pending" | "ok" | "error"; host: string; model: string; ms?: number; error?: string; simulated?: boolean };
+
+function ModelServiceStatus(props: { result?: ServiceTest; id: string }) {
+  const state = () => props.result?.state;
+  return <View testID={"service-status-" + props.id} style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 5 }}>
+    <Indicator status={state() === "ok" ? "online" : state() === "pending" ? "waiting" : state() === "error" ? "error" : "idle"} />
+    <Text style={{ fontSize: 12.5, numberOfLines: 1, color: state() === "ok" ? colors.up : state() === "error" ? colors.danger : state() === "pending" ? colors.warn : colors.muted }}>
+      {state() === "ok" ? (props.result?.simulated ? L("Simulated pass", "模拟通过") : L("Passed", "已通过"))
+        : state() === "pending" ? L("Waiting", "等待中") : state() === "error" ? L("Failed", "未通过") : L("Untested", "未测试")}
+    </Text>
+  </View>;
+}
+
+/** Services are fetched only while the owner is managing them. Key drafts live only in the editor. */
+function ModelServices(props: { hub: Hub; settings: Settings; phone?: boolean }) {
+  const manifest = signal<ModelServiceManifest | null>(null);
+  const selected = signal(""), panel = signal<"list" | "edit" | "details">("list");
+  const busy = signal(false), note = signal(""), hostName = signal("");
+  const original = signal<ModelService | null>(null);
+  const name = signal(""), protocol = signal<ModelServiceProtocol>("responses"), baseUrl = signal(""), model = signal(""), apiKey = signal("");
+  const results = props.settings.serviceTestResults;
+  const runningKey = signal("");
+  const idFor = (s: ModelService) => s.id + ":" + s.revision;
+  const active = () => manifest()?.services.find((s) => s.id === selected());
+  const previous = () => { const s = active(); return s ? results()[idFor(s)] : undefined; };
+  const hosts = () => props.hub.status()?.hosts ?? [];
+  const defaultHost = () => hosts().find((h) => h.primary)?.host ?? hosts()[0]?.host ?? "";
+  const targetHost = () => hostName() || defaultHost();
+  const unchangedTarget = () => original()?.protocol === protocol() && original()?.baseUrl === baseUrl().trim();
+  const base = () => unchangedTarget() ? original()!.baseUrl : normalizeModelServiceBase(baseUrl(), protocol());
+  const endpoint = () => unchangedTarget() ? modelServiceEndpoint(original()!) : previewModelServiceEndpoint({ protocol: protocol(), baseUrl: baseUrl() });
+  const keyNeeded = () => !original() || original()!.protocol !== protocol() || original()!.baseUrl !== base();
+  const valid = () => !!(name().trim() && model().trim() && base() && (!keyNeeded() || apiKey().trim()));
+  const fallback = () => L("Existing configuration", "沿用现有配置");
+  const memberIds = () => [...new Set([
+    ...(props.settings.view()?.effective.agents ?? []).map((a) => a.id),
+    ...Object.keys(manifest()?.bindings ?? {}).filter((p) => p.startsWith("member:")).map((p) => p.slice(7)),
+  ])];
+  const purposes = () => [
+    { id: "chat", label: L("Main chat", "主聊天") }, { id: "router", label: L("Task planning", "任务调度") }, { id: "judge", label: L("Decision review", "决策评审") },
+    ...memberIds().map((id) => ({ id: "member:" + id, label: L("Member", "成员任务") + " · " + displayName(id) })),
+  ];
+  const usedBy = () => Object.entries(manifest()?.bindings ?? {}).filter(([, id]) => id === selected())
+    .map(([p]) => purposes().find((x) => x.id === p)?.label ?? p);
+  let alive = true, generation = 0, timer: ReturnType<typeof setTimeout> | undefined;
+  let watching: { id: string; read: () => void; schedule: () => void } | undefined;
+  let wasLive = false;
+  effect(() => {
+    const live = props.hub.socketLive(), pushedId = props.hub.status()?.model_test?.testId;
+    const changed = wasLive !== live;
+    wasLive = live;
+    untracked(() => {
+      if (!watching) return;
+      if (pushedId === watching.id || (changed && live)) watching.read();
+      else if (changed) watching.schedule();
+    });
+  });
+  const stopTest = () => {
+    watching = undefined;
+    generation++;
+    clearTimeout(timer);
+    const key = runningKey();
+    runningKey.set("");
+    if (key) results.update((all) => { const next = { ...all }; delete next[key]; return next; });
+  };
+  cleanup(() => { alive = false; stopTest(); apiKey.set(""); });
+  const show = (next: "list" | "edit" | "details") => {
+    apiKey.set(""); note.set(""); panel.set(next);
+  };
+  const load = async () => {
+    const r = await props.hub.api("GET", servicePath);
+    if (!alive) return;
+    if (r.ok && Array.isArray(r.data.services) && r.data.bindings) manifest.set(r.data as ModelServiceManifest);
+    else note.set(r.status === 404 ? L("Update your Noop hub to manage model services.", "请先更新 Noop Hub 以管理模型服务。") : String(r.data.error ?? L("Could not load services.", "无法读取模型服务。")));
+  };
+  void load();
+  const openDetails = (s: ModelService) => {
+    show("details"); selected.set(s.id); hostName.set(defaultHost());
+  };
+  const edit = (s?: ModelService) => {
+    show("edit"); original.set(s ?? null); selected.set(s?.id ?? crypto.randomUUID()); name.set(s?.name ?? "");
+    protocol.set(s?.protocol ?? "responses"); baseUrl.set(s?.baseUrl ?? ""); model.set(s?.model ?? "");
+  };
+  const write = async (method: string, path: string, body: unknown) => {
+    if (busy()) return false;
+    busy.set(true); note.set("");
+    try {
+      const r = await props.hub.api(method, path, body);
+      if (!alive) return false;
+      if (r.ok && Array.isArray(r.data.services) && r.data.bindings) {
+        manifest.set(r.data as ModelServiceManifest); props.settings.toast.show(L("Saved", "已保存")); return true;
+      }
+      if (r.status === 409) {
+        await load(); if (!alive) return false;
+        // Reopen after a conflict so edits are always made against the revision the owner actually saw.
+        show("list");
+      }
+      note.set(String(r.data.error ?? L("Could not save the change.", "保存失败。"))); return false;
+    } finally { if (alive) busy.set(false); }
+  };
+  const save = async () => {
+    if (!valid()) return;
+    const id = selected();
+    const done = await write("PUT", servicePath, { id, name: name().trim(), protocol: protocol(), baseUrl: baseUrl().trim(),
+      model: model().trim(), revision: original()?.revision ?? 0, ...(apiKey().trim() ? { apiKey: apiKey().trim() } : {}) });
+    if (done) { const saved = manifest()!.services.find((s) => s.id === id); if (saved) openDetails(saved); }
+  };
+  const remove = async () => {
+    const s = active();
+    if (!s || usedBy().length || busy()) return;
+    const answer = await AlertDialog.show({ title: L(`Delete ${s.name}?`, `删除「${s.name}」？`),
+      actions: [{ id: "cancel", label: L("Cancel", "取消"), role: "cancel" }, { id: "delete", label: L("Delete", "删除"), role: "destructive" }] });
+    if (!alive || answer.action !== "delete") return;
+    if (await write("DELETE", servicePath, { id: s.id, revision: s.revision })) show("list");
+  };
+  const test = async () => {
+    const s = active(), host = targetHost();
+    if (!s || !host || runningKey()) return;
+    stopTest();
+    const run = generation, until = Date.now() + 150_000;
+    const key = idFor(s);
+    runningKey.set(key);
+    const set = (r: ServiceTest) => {
+      results.update((all) => ({ ...all, [key]: r }));
+      if (r.state !== "pending") runningKey.set("");
+    };
+    const fail = (msg: string) => set({ state: "error", host, model: s.model, error: msg });
+    set({ state: "pending", host, model: s.model }); note.set("");
+    const start = await props.hub.api("POST", servicePath + "/test", { id: s.id, revision: s.revision, host });
+    if (run !== generation) return;
+    if (!start.ok || typeof start.data.testId !== "string") return fail(modelTestError(start.data.error));
+    const path = servicePath + "/test/" + encodeURIComponent(start.data.testId);
+    let reading = false, requested = false, delay = 2000;
+    const schedule = () => {
+      clearTimeout(timer);
+      const remaining = Math.max(0, until - Date.now());
+      // The live hub pushes completion. Only an offline socket checks periodically.
+      const wait = props.hub.socketLive() && !isDemo(props.hub.cfg.url) ? remaining : Math.min(delay, remaining);
+      timer = setTimeout(() => void read(), wait);
+      delay = 5000;
+    };
+    const read = async () => {
+      if (run !== generation || !watching) return;
+      if (reading) { requested = true; return; }
+      reading = true; requested = false;
+      clearTimeout(timer);
+      const reply = await props.hub.api("GET", path);
+      if (run !== generation) return;
+      reading = false;
+      if (reply.ok && (reply.data.state === "ok" || reply.data.state === "error")) {
+        watching = undefined;
+        const result = reply.data as ServiceTest;
+        set(result.state === "error" ? { ...result, error: modelTestError(result.error) } : { ...result, error: undefined });
+        return;
+      }
+      if (!reply.ok && reply.status > 0) {
+        watching = undefined; return fail(modelTestError(reply.data.error));
+      }
+      if (Date.now() >= until) { watching = undefined; return fail(L("Timed out waiting for the host.", "等待执行主机响应超时。")); }
+      if (requested) void read(); else schedule();
+    };
+    watching = { id: start.data.testId, read: () => void read(), schedule };
+    await read();
+  };
+  const close = () => { if (!busy()) show("list"); };
+  const Message = () => <If when={note()}><Text testID="model-service-note" style={{ fontSize: 13, lineHeight: 19, color: colors.danger }}>{note()}</Text></If>;
+  const form = () => <View style={{ gap: 14 }}>
+    <Field label={L("Service name", "服务名称")} value={name()} onChange={name.set} maxLength={80} testID="model-service-name" autoFocus />
+    <Dropdown label={L("Protocol", "API 协议")} value={modelProtocols[protocol()]} selected={protocol()}
+      options={Object.entries(modelProtocols).map(([id, label]) => ({ id, label, testID: "model-protocol-" + id }))}
+      onPick={(id) => protocol.set(id as ModelServiceProtocol)} testID="model-service-protocol" />
+    <Field label="Base URL" value={baseUrl()} onChange={baseUrl.set} placeholder="https://gateway.example/v1" keyboardType="url" testID="model-service-base"
+      hint={endpoint() ? L("Request address: ", "请求地址：") + endpoint() : (baseUrl() ? L("Enter an HTTPS base URL or a loopback HTTP address.", "请输入 HTTPS 服务地址或执行主机的回环 HTTP 地址。") : undefined)} />
+    <Field label={L("Model ID", "模型 ID")} value={model()} onChange={model.set} placeholder="team-pro" testID="model-service-model" />
+    <Field label="API Key" value={apiKey()} onChange={apiKey.set} masked testID="model-service-key"
+      hint={isDemo(props.hub.cfg.url) ? L("Demo: enter a dummy key.", "演示模式，请输入虚拟密钥。")
+        : keyNeeded() ? L("Required for this destination. The saved key cannot be displayed.", "此目标地址需要填写密钥，保存后无法查看。") : L("Leave blank to keep the current key.", "留空保留现有密钥。")} />
+    <Message />
+  </View>;
+  const formActions = () => <><View style={{ flex: 1 }} /><Button label={L("Cancel", "取消")} variant="ghost" disabled={busy()} onPress={close} />
+    <Button label={L("Save service", "保存服务")} variant="primary" disabled={!valid() || busy()} onPress={() => void save()} testID="model-service-save" /></>;
+  const details = () => <If when={active()}>{(s) => <View style={{ gap: 14 }}>
+    <Text style={{ fontSize: 14, color: colors.muted }}>{s().name} · {modelProtocols[s().protocol]}</Text>
+    <FieldHint text={s().baseUrl} />
+    <Dropdown label={L("Execution host", "执行主机")} selected={targetHost()} value={targetHost() || L("No machines", "暂无主机")}
+      options={hosts().map((h) => ({ id: h.host, label: h.host, detail: h.primary ? L("Primary", "主控机") : undefined }))}
+      onPick={hostName.set} testID="model-test-host" />
+    <FieldHint text={isDemo(props.hub.cfg.url) ? L("Demo tests are simulated on this device.", "演示模式会在本机模拟测试结果。")
+      : L("The host sends a short request to this model. Your provider may charge for it.", "执行主机会向指定模型发送一个短请求，服务商可能收取少量费用。")} />
+    <If when={previous()}>{(r) => <View style={{ gap: 13 }}>
+      <View testID="model-test-result" style={{ flexDirection: "row", alignItems: "center", gap: 9, padding: 14, borderRadius: radius.control,
+        backgroundColor: r().state === "ok" ? tints.up : r().state === "error" ? tints.danger : colors.raised }}>
+        <Indicator status={r().state === "ok" ? "online" : r().state === "error" ? "error" : "waiting"} />
+        <View style={{ flex: 1, gap: 4 }}>
+          <Text style={{ fontWeight: "600", fontSize: 17, color: colors.text }}>
+            {r().state === "pending" ? L("Waiting for host", "等待主机响应") : r().state === "ok"
+              ? (r().simulated ? L("Simulated success", "模拟连接成功") : L("Connection succeeded", "连接成功")) : L("Test failed", "测试失败")}
+          </Text>
+          <If when={r().error}><Text style={{ fontSize: 13, color: colors.muted }}>{r().error}</Text></If>
+        </View>
+      </View>
+      <Group title={L("This test", "本次测试")}>
+        <SetRow first label={L("Execution host", "执行主机")} value={r().host} />
+        <SetRow label={L("Model ID", "模型 ID")} value={r().model} />
+        <SetRow label={L("Response time", "响应耗时")} value={r().ms == null ? "—" : r().ms + " ms"} />
+        <SetRow label={L("Request address", "请求地址")} below={<Text style={{ userSelect: "text", fontSize: 13, color: colors.muted }}>{modelServiceEndpoint(s())}</Text>} />
+      </Group>
+      <Group title={L("Verification scope", "验证范围")}>
+        <SetRow first label={L("Model API", "模型接口")} detail={L("One short model request on the selected host.", "在所选主机上发送一次短模型请求。")} />
+        <If when={s().protocol !== "chat-completions"}><SetRow label={L("Member tasks", "成员任务")}
+          detail={L("Workspace tools require separate CLI verification.", "执行器和工作区工具需另行验证。")} /></If>
+      </Group>
+    </View>}</If>
+    <Button label={previous()?.state === "ok" || previous()?.state === "error" ? L("Test again", "重新测试") : L("Test connection", "测试连接")}
+      variant="primary" disabled={busy() || !targetHost() || !!runningKey()} onPress={() => void test()} testID="model-service-test" />
+    <If when={!previous()}><FieldHint text={s().protocol === "chat-completions" ? L("Supports chat, planning, and decision review.", "适用于主聊天、任务调度和决策评审。")
+      : L("Supports chat, planning, and decision review. Member tasks also require the matching CLI on the executing host.", "适用于主聊天、任务调度和决策评审。成员任务还需要执行主机安装对应 CLI。")} /></If>
+    <If when={usedBy().length}><FieldHint text={L("To delete, first change these bindings: ", "如需删除，先更改这些用途的绑定：") + usedBy().join("、")} /></If>
+    <Message />
+  </View>}</If>;
+  const detailActions = () => <><Button label={L("Delete", "删除")} variant="ghost" disabled={busy() || usedBy().length > 0} onPress={() => void remove()} testID="model-service-delete" />
+    <View style={{ flex: 1 }} /><Button label={L("Edit service", "编辑服务")} variant="secondary" disabled={busy()} onPress={() => edit(active())} testID="model-service-edit" /></>;
+  return <View style={{ gap: 18, paddingHorizontal: props.phone ? 16 : 0 }}>
+    <If when={!props.phone || panel() === "list"}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+        <Text role="header" style={{ flex: 1, fontSize: props.phone ? 24 : 28, fontWeight: "600", color: colors.text }}>{L("Model services", "模型服务")}</Text>
+        <If when={!props.phone}><Button label={L("Add service", "添加服务")} icon="plus" variant="primary" disabled={!manifest() || busy()} onPress={() => edit()} testID="model-service-new" /></If>
+      </View>
+      <Group title={L("Configured services", "已添加的服务")}>
+        <If when={manifest()} else={<SetRow first label={L("Reload services", "重新加载服务")} onPress={() => void load()} />}>
+          {(v) => <If when={v().services.length} else={<SetRow first label={L("No services yet", "尚未添加服务")} />}>
+            <Each of={v().services} key={(s) => s.id}>{(s, i) => <SetRow first={i() === 0} label={s().name} detail={modelProtocols[s().protocol] + " · " + s().model}
+              leading={<Icon name={s().protocol === "chat-completions" ? "chat" : "layers"} size={20} tint={colors.info} />}
+              trailing={<ModelServiceStatus result={results()[idFor(s())]} id={s().id} />}
+              chevron onPress={() => openDetails(s())} testID={"model-service-" + s().id} />}</Each>
+          </If>}
+        </If>
+        <If when={props.phone && manifest()}><SetRow label={L("Add service", "添加服务")} tone="accent"
+          leading={<Icon name="plus" size={18} tint={colors.info} />} onPress={() => edit()} disabled={busy()} testID="model-service-new" /></If>
+      </Group>
+      <If when={manifest()}>{(v) => <Group title={L("Use for", "调用用途")} hint={L("A bound purpose only sends requests to the chosen service. Member tasks require Responses or Anthropic Messages.", "选定服务后，该用途只向此服务发送请求。成员任务需选用 Responses 或 Anthropic Messages。")}>
+        <Each of={purposes()} key={(p) => p.id}>{(p, i) => <SetRow first={i() === 0} label={p().label} trailing={
+          <Dropdown label={p().label} hideLabel value={v().services.find((s) => s.id === v().bindings[p().id])?.name ?? fallback()} selected={v().bindings[p().id] ?? ""}
+            options={[{ id: "", label: fallback(), testID: "binding-default" }, ...v().services.filter((s) => modelServiceSupports(s.protocol, p().id)).map((s) => ({ id: s.id, label: s.name, detail: s.model, testID: "binding-use-" + s.id }))]}
+            onPick={(id) => void write("PUT", servicePath + "/bindings", {
+              purpose: p().id, serviceId: id || null, expectedServiceId: v().bindings[p().id] ?? null,
+              serviceRevision: v().services.find((s) => s.id === id)?.revision,
+            })} testID={"binding-" + p().id} />} />}</Each>
+      </Group>}</If>
+      <If when={panel() === "list"}><Message /></If>
+    </If>
+    <If when={panel() !== "list"}>
+      <If when={props.phone} else={<FormDialog testID="model-service-panel" open scroll title={panel() === "edit" ? (original() ? L("Edit model service", "编辑模型服务") : L("Add model service", "添加模型服务")) : active()?.name ?? ""}
+        onClose={close} footer={<If when={panel() === "edit"} else={detailActions()}>{formActions()}</If>}>
+        <If when={panel() === "edit"} else={details()}>{form()}</If>
+      </FormDialog>}>
+        <Button testID="model-service-back" label={L("Model services", "返回模型服务")} size="sm" variant="ghost" disabled={busy()} onPress={close} />
+        <Text role="header" style={{ fontSize: 26, fontWeight: "600", color: colors.text }}>
+          {panel() === "edit" ? (original() ? L("Edit model service", "编辑模型服务") : L("Add model service", "添加模型服务")) : previous() ? L("Connection test", "测试连接") : active()?.name}
+        </Text>
+        <If when={panel() === "edit"} else={details()}>{form()}</If>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <If when={panel() === "edit"} else={detailActions()}>{formActions()}</If>
+        </View>
+      </If>
+    </If>
+  </View>;
+}
+
+/** The task runner reads these keys independently of MCP. */
 const CLAUDE_KEYS = [
   { name: "CLAUDE_CODE_OAUTH_TOKEN", label: () => L("Claude login", "Claude 登录"), hint: () => L("Token from `claude setup-token` (valid one year)", "`claude setup-token` 输出的令牌（一年有效）") },
   { name: "ANTHROPIC_API_KEY", label: () => "API Key", hint: () => L("Used when the subscription runs out", "订阅额度用尽时使用") },
@@ -4523,6 +4811,7 @@ function PhoneSettings(props: { hub: Hub; push: Push; settings: Settings; onOpen
       <Section title={L("MCP servers", "MCP 服务")} hint={MCP_HINT()}>
         <McpRows settings={props.settings} />
       </Section>
+      <Section title={L("Models", "模型")}><SetRow first label={L("Model services", "模型服务")} chevron onPress={() => props.onOpen({ name: "models" })} testID="settings-models" /></Section>
       <Section title="Claude" hint={CLAUDE_HINT()}>
         <ClaudeKeyRows settings={props.settings} />
       </Section>
@@ -4873,6 +5162,7 @@ type Route =
   | { name: "team" }
   | { name: "task"; id: string }
   | { name: "host"; host: string }
+  | { name: "models" }
   | { name: "notify" }
   | { name: "member"; id: string }
   | { name: "routine"; routine: string }
@@ -6124,6 +6414,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       case "task": return L(`Task ${r.id}`, `任务 ${r.id}`);
       case "tasks": return L("All tasks", "全部任务");
       case "host": return L(`Machine ${r.host}`, `机器 ${r.host}`);
+      case "models": return L("Model services", "模型服务");
       case "notify": return L("Notifications", "通知");
       case "member": return displayName(r.id);
       case "routine": return r.routine;
@@ -6220,6 +6511,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
             <TeamSettings hub={hub} push={push} settings={settings} wide={wide()} onRules={() => openRules(true)} onConnection={props.onConnection} onDisconnect={props.onDisconnect} onMachine={(host) => nav.push({ name: "host", host })} />
           </If>
         );
+      case "models": return <Grouped testID="phone-model-services"><ModelServices phone hub={hub} settings={settings} /></Grouped>;
       case "notify": return <PhoneNotify push={push} settings={settings} />;
       case "member": return <PhoneMember id={r.id} settings={settings} />;
       case "routine": return <PhoneRoutine name={r.routine} settings={settings} />;

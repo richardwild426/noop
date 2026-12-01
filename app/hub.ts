@@ -63,6 +63,7 @@ export type TaskInfo = {
   /** state "nohost": what the task needs that no online machine has ("os:windows"). */
   needs?: string;
   started?: string; created?: string; finished?: string; updated?: string; attempt?: string; decision?: string; cli?: string; model?: string;
+  model_service_name?: string; model_reported?: string;
   request?: string;
   /** state "active": its agent's latest sign of life. */
   activity?: Activity;
@@ -87,6 +88,7 @@ export function taskConversation(task: TaskInfo, events: HubEvent[]): HubEvent[]
 }
 
 export type Status = {
+  model_test?: { testId: string };
   channels_revision?: string;
   tasks: Record<"proposed" | "inbox" | "active" | "blocked" | "failed" | "done", number>;
   active: TaskInfo[];

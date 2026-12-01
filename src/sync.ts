@@ -10,6 +10,7 @@ import "./test-isolation";
 // sync-base/ (content of each path as last synced; used to revert and to merge appends), sync.lock (cross-process).
 // Modes: remote (noop.toml has [cloud] url + [server] token) · HUB_SYNC=local (no remote; commits are no-ops) ·
 //        HUB_SYNC_FAKE=<sqlite file> (offline tests: the real Worker module over bun:sqlite, in-process).
+import { type ModelServiceManifest, MODEL_SERVICES_FILE } from "../cloud/src/model-services";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { hostname } from "node:os";
@@ -22,7 +23,13 @@ export const MAX_FILE = 1_500_000;
 // ------------------------------------------------------------------ locations (resolved lazily so tests can repoint DATA)
 let dataDir = "", homeDir = "";
 /** home defaults to the folder containing the mirror. */
-export function setSyncData(dir: string, home = dirname(dir)) { dataDir = dir; homeDir = home; transport = undefined; }
+export function setSyncData(dir: string, home = dirname(dir)) {
+  dataDir = dir;
+  homeDir = home;
+  transport = undefined;
+  lastSyncOk = false;
+  probeHint = undefined;
+}
 const D = () => dataDir;
 const HOME = () => homeDir;
 export const hubTomlPath = () => process.env.HUB_CONF || join(HOME(), "noop.toml");
@@ -51,21 +58,36 @@ export function writeHubToml(patch: Record<string, Record<string, string>>) {
 
 // ------------------------------------------------------------------ transport
 export type Reply = { status: number; json: any } | null; // null = network failure
-export type Transport = ((path: string, init?: { method?: string; body?: unknown }) => Promise<Reply>) & { meter?: { requests: number; rowsWritten: number } };
+export type Transport = ((path: string, init?: { method?: string; body?: unknown }) => Promise<Reply>) & { modelHub?: string; meter?: { requests: number; rowsWritten: number } };
 let transport: Transport | null | undefined;
 export function setTransport(t: Transport | null) { transport = t; }
 
+// Piggyback a pending test on the daemon's existing changes request, including a configured host alias.
+let probeHost: string | undefined, probeHint: string | undefined;
+let lastSyncOk = false;
+let syncedModelHub: string | undefined;
+let modelEpoch = 0;
+export const modelSyncOnline = (hub?: string) => lastSyncOk && (!hub || syncedModelHub === hub.replace(/\/$/, ""));
+export const modelSyncEpoch = () => modelEpoch;
+export function listenForModelProbes(host: string) { probeHost = host; }
+export function takeModelProbeHint() { const id = probeHint; probeHint = undefined; return id; }
+
 function httpTransport(url: string, token: string): Transport {
   const base = url.replace(/\/$/, "");
-  return async (path, init = {}) => {
+  const transport: Transport = async (path, init = {}) => {
     try {
       const r = await fetch(base + path, {
         method: init.method ?? "GET", body: init.body === undefined ? undefined : JSON.stringify(init.body),
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "X-Noop-Host": process.env.HUB_HOST || machineName() }, signal: AbortSignal.timeout(60_000),
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "X-Noop-Host": probeHost || process.env.HUB_HOST || machineName(),
+          ...(probeHost && path.startsWith("/api/files/changes?") ? { "X-Noop-Model-Probes": "1" } : {}) }, signal: AbortSignal.timeout(60_000),
       });
+      const hint = r.headers.get("X-Noop-Model-Test");
+      if (hint) probeHint = hint;
       return { status: r.status, json: await r.json().catch(() => ({})) };
     } catch { return null; }
   };
+  transport.modelHub = base;
+  return transport;
 }
 
 /** In-process fake: the real Worker module over a bun:sqlite file (shared by all processes using the same file). */
@@ -118,6 +140,10 @@ export function adoptCloudUrl(url: unknown): boolean {
   if (!cur || cur === next) return false;
   writeHubToml({ cloud: { url: next } });
   transport = undefined;
+  lastSyncOk = false;
+  modelEpoch++;
+  probeHint = undefined;
+  lastPull.delete(HOME());
   console.error(`sync: the hub moved, now syncing with ${next}`);
   return true;
 }
@@ -132,7 +158,7 @@ const lastPull = new Map<string, number>(), lastPush = new Map<string, number>()
 
 // ------------------------------------------------------------------ state
 type Entry = { v: number; h: string; m: number; s: number };
-type State = { rev: number; files: Record<string, Entry> };
+type State = { rev: number; modelHub?: string; files: Record<string, Entry> };
 function loadState(): State {
   try { return JSON.parse(readFileSync(STATE(), "utf8")); } catch { return { rev: 0, files: {} }; }
 }
@@ -215,6 +241,7 @@ export function scan(st: State): Change[] {
   const changes: Change[] = [];
   const seen = new Set<string>();
   for (const rel of walk()) {
+    if (rel === MODEL_SERVICES_FILE) continue; // managed by the hub, never a machine edit
     seen.add(rel);
     const e = st.files[rel];
     const { m, s } = stamp(rel);
@@ -230,7 +257,7 @@ export function scan(st: State): Change[] {
   }
   // deletions first: the Worker assigns revs in this order, so x/y is gone everywhere before x is written as a file
   const gone: Change[] = [];
-  for (const [rel, e] of Object.entries(st.files)) if (!seen.has(rel) && !ignored(rel)) gone.push({ path: rel, base_version: e.v, deleted: true });
+  for (const [rel, e] of Object.entries(st.files)) if (rel !== MODEL_SERVICES_FILE && !seen.has(rel) && !ignored(rel)) gone.push({ path: rel, base_version: e.v, deleted: true });
   return [...gone, ...changes];
 }
 
@@ -334,8 +361,31 @@ function applyRemote(st: State, f: Remote): "ok" | "merged" | "lost" {
 /** Progress after each page of a pull: files and (decoded) bytes received so far. */
 export type PullProgress = (files: number, bytes: number) => void;
 
+/** A different Worker may have the same service ID/version or no catalog at all.
+ * Bootstrap its snapshot independently of the existing general file cursor. */
+async function bootstrapModelServices(st: State, t: Transport): Promise<boolean> {
+  if (!t.modelHub || st.modelHub === t.modelHub) return true;
+  const reply = await t("/api/host/model-services");
+  if (!reply || (reply.status !== 200 && reply.status !== 404)) return false;
+  const snapshot = reply.status === 200 ? reply.json as {version:number; manifest: ModelServiceManifest} : null;
+  if (snapshot && (!Number.isSafeInteger(snapshot.version) || snapshot.version < 0 || !Array.isArray(snapshot.manifest?.services) || !snapshot.manifest.bindings)) return false;
+  if (snapshot?.version) {
+    const data = new TextEncoder().encode(JSON.stringify(snapshot.manifest));
+    writeAtomic(join(D(), MODEL_SERVICES_FILE), data);
+    setBase(MODEL_SERVICES_FILE, data);
+    st.files[MODEL_SERVICES_FILE] = { v: snapshot.version, h: hash(data), ...stamp(MODEL_SERVICES_FILE) };
+  } else {
+    rmFile(join(D(), MODEL_SERVICES_FILE));
+    setBase(MODEL_SERVICES_FILE, null);
+    delete st.files[MODEL_SERVICES_FILE];
+  }
+  st.modelHub = t.modelHub;
+  return true;
+}
+
 async function _pull(st: State, t: Transport, progress?: PullProgress): Promise<{ ok: boolean; lost: Set<string>; seen: Set<string> }> {
   const lost = new Set<string>(), seen = new Set<string>();
+  if (!await bootstrapModelServices(st, t)) return { ok: false, lost, seen };
   let files = 0, bytes = 0;
   for (let page = 0; page < 10_000; page++) {
     const r = await t(`/api/files/changes?since=${st.rev}`);
@@ -360,6 +410,9 @@ export async function pull(opts: { force?: boolean; progress?: PullProgress } = 
   if (!opts.force && syncTiming.now() - (lastPull.get(HOME()) ?? -Infinity) < syncTiming.pullMinMs) return true;
   return withLock(async () => {
     const ok = (await _pull(loadState(), t, opts.progress)).ok;
+    lastSyncOk = ok;
+    syncedModelHub = ok ? t.modelHub : undefined;
+    if (!ok) lastPull.delete(HOME());
     if (ok) lastPull.set(HOME(), syncTiming.now());
     return ok;
   });
@@ -380,8 +433,8 @@ async function rebase(st: State, t: Transport): Promise<boolean> {
       if (ignored(f.path) || f.path.includes("..") || f.deleted || f.content == null) continue;
       const remote = unb64(f.content), local = readLocal(f.path);
       setBase(f.path, remote);
-      if (!local) {
-        if (st.files[f.path]) { next.files[f.path] = { v: f.version, h: f.hash ?? hash(remote), m: -1, s: -1 }; continue; } // we deleted it since
+      if (!local || f.path === MODEL_SERVICES_FILE) {
+        if (f.path !== MODEL_SERVICES_FILE && st.files[f.path]) { next.files[f.path] = { v: f.version, h: f.hash ?? hash(remote), m: -1, s: -1 }; continue; } // we deleted it since
         writeAtomic(join(D(), f.path), remote);
         next.files[f.path] = { v: f.version, h: f.hash ?? hash(remote), ...stamp(f.path) };
         continue;
@@ -394,6 +447,11 @@ async function rebase(st: State, t: Transport): Promise<boolean> {
     next.rev = r.json.rev;
     if (!r.json.more) break;
   }
+  if (!next.files[MODEL_SERVICES_FILE]) {
+    rmFile(join(D(), MODEL_SERVICES_FILE));
+    setBase(MODEL_SERVICES_FILE, null);
+  }
+  modelEpoch++;
   st.rev = next.rev; st.files = next.files;
   saveState(st);
   return true;
@@ -428,7 +486,7 @@ export async function commitPush(msg: string, opts: { force?: boolean } = {}): P
       if (!changes.length) { saveState(st); return true; }
       const lazy = changes.every((c) => latestOnly(c.path));
       if (lazy && !opts.force && syncTiming.now() - (lastPush.get(HOME()) ?? -Infinity) < syncTiming.lazyPushMs) { saveState(st); return true; }
-      const r = await t("/api/files/commit", { method: "POST", body: { msg, changes: wire(changes) } });
+      const r = await t("/api/files/commit", { method: "POST", body: { msg, changes: wire(changes), modelServicesVersion: st.files[MODEL_SERVICES_FILE]?.v ?? 0 } });
       if (!r) { saveState(st); return false; } // offline: changes stay pending locally
       if (r.status === 429) { lastPush.set(HOME(), syncTiming.now()); saveState(st); return false; } // over the Worker's budget: later
       if (r.status === 200) { recordCommitted(st, changes, r.json.files); lastPush.set(HOME(), syncTiming.now()); saveState(st); return true; }

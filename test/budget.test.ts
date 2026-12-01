@@ -22,6 +22,12 @@ const OTHER_REQUESTS = CHANNEL_REQUESTS + (HOSTS.length * TASKS_PER_HOST * 2 + 9
 const GUESTS = 3, GUEST_ASKS = GUESTS * Math.ceil(DAY_MIN * 60_000 / GUEST_IDLE_MS);
 // The receipt index only includes owner sends with client_id; fleet events add no index rows.
 const RECEIPT_ROWS = 50;
+// One service edit + binding, a revision notice/pull/ack for each, 3 cold credential
+// reads and 1 manual probe (owner starts/reads, host takes/reports; up to 32 reads
+// with the owner socket disconnected). Normal fleet pulls carry probe hints.
+const BYOK_REQUESTS = 2 + 2 * 4 + HOSTS.length + 4 + 32;
+const BYOK_ROWS = 2 * 12 + 12; // catalog, credential, indexed sync/inbox and probe state changes
+
 const OTHER_ROWS = RECEIPT_ROWS + (HOSTS.length * TASKS_PER_HOST * 2 + 96) * 2 + 50 * 6 + 2_000; // + events the fleet reports
 
 let W = "", t: sync.Transport;
@@ -67,8 +73,8 @@ test("a fleet day stays under the free-plan target", async () => {
     clock += 60_000;
   }
 
-  const requests = t.meter!.requests + OTHER_REQUESTS + GUEST_ASKS;
-  const rowsWritten = t.meter!.rowsWritten * INDEX_FACTOR + OTHER_ROWS + GUEST_ASKS;
+  const requests = t.meter!.requests + OTHER_REQUESTS + GUEST_ASKS + BYOK_REQUESTS;
+  const rowsWritten = t.meter!.rowsWritten * INDEX_FACTOR + OTHER_ROWS + GUEST_ASKS + BYOK_ROWS;
   console.log(`fleet day: ${requests} requests (target ${TARGET.requests}), ~${rowsWritten} rows written (target ${TARGET.rowsWritten})`);
   expect(requests).toBeLessThanOrEqual(TARGET.requests);
   expect(rowsWritten).toBeLessThanOrEqual(TARGET.rowsWritten);

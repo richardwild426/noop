@@ -2273,6 +2273,30 @@ describe("commands", () => {
     await app.waitFor("id:mcp-signin-linear");
   });
 
+  test("model services show a pending probe and its failure when back on the phone list", async () => {
+    let completed = false;
+    const service = { id: "gateway", revision: 1, name: "Gateway", protocol: "responses", model: "custom", baseUrl: "https://gateway.example/v1" };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 375, height: 812, platform: "ios", clock: {}, network: {
+      ...server([], [], { n: 0 }),
+      [`GET ${URL}/api/model-services`]: { body: { services: [service], bindings: {} } },
+      [`POST ${URL}/api/model-services/test`]: { body: { testId: "test-one" } },
+      [`GET ${URL}/api/model-services/test/test-one`]: () => ({ body: { host: "linux-box", model: "custom",
+        ...(completed ? { state: "error", error: "Model service HTTP 401" } : { state: "pending" }) } }),
+    } });
+    await app.press("id:settings-top");
+    await app.press("id:settings-models");
+    await app.waitFor("id:service-status-gateway >> text:Untested");
+    await app.press("id:model-service-gateway");
+    await app.press("id:model-service-test");
+    await app.waitFor("text:Waiting for host");
+    await app.press("id:model-service-back");
+    await app.waitFor("id:service-status-gateway >> text:Waiting");
+    completed = true;
+    await app.waitFor("id:service-status-gateway >> text:Failed", { timeout: 8000 });
+    await app.press("id:model-service-gateway");
+    await app.waitFor("text:/Check the API key and its model permissions/");
+  });
+
   test("settings adds, replaces and deletes shared keys without ever showing a value", async () => {
     const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
     const sent: any[] = [];

@@ -17,7 +17,9 @@
 // MCP (Claude / ChatGPT connectors): /mcp + OAuth 2.1 at /oauth/* and /.well-known/oauth-* — see mcp.ts and docs/mcp.md.
 // Every other /api/* and /media/* needs Bearer <HUB_TOKEN|session> (or ?token= for WebSocket / <img>).
 import { DurableObject } from "cloudflare:workers";
-import { b64dec, b64enc, handleFiles, handleReadFiles, initFilesSchema } from "./files";
+import { b64dec, b64enc, handleFiles, handleReadFiles, initFilesSchema, publishModelServices } from "./files";
+import { initModelServiceSchema, modelServiceApi, readModelServiceManifest } from "./model-service-storage";
+import { cloudModelProbe, initProbeSchema, pendingModelProbe } from "./model-probes";
 import { FREE, LEAN, SHED, TARGET, latestOnly } from "./budget";
 import { CHANNEL_SLUG, channelDigest, channelsView, taskHistory, taskInfo } from "./tools";
 import { CODE_RE, newCode, normCode } from "./authcode";
@@ -172,7 +174,9 @@ const isMcpPath = (p: string) => p === "/mcp" || p.startsWith("/oauth/") || p.st
 type Usage = { day: string; requests: number; rowsRead: number; rowsWritten: number; routes: Record<string, [number, number, number]> };
 /** "POST /api/files/commit": the route without ids, so a day's breakdown stays a few dozen keys. */
 export const routeKey = (req: Request) => {
-  const p = new URL(req.url).pathname.replace(/\/(T|D)-[\w-]+/g, "/:id").replace(/^\/media\/.*/, "/media/:id");
+  const p = new URL(req.url).pathname
+    .replace(/^(\/api\/(?:host\/model-services|host\/model-tests|model-services\/test))\/[^/]+$/, "$1/:id")
+    .replace(/\/(T|D)-[\w-]+/g, "/:id").replace(/^\/media\/.*/, "/media/:id");
   return `${req.method} ${p.length > 40 ? p.slice(0, 40) : p}`;
 };
 
@@ -207,7 +211,9 @@ export class Hub extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS mcp_oauth (name TEXT PRIMARY KEY, sealed TEXT, updated TEXT);
       CREATE TABLE IF NOT EXISTS mcp_oauth_pending (state TEXT PRIMARY KEY, name TEXT, verifier TEXT, created INTEGER);`);
     initFilesSchema(this.sql);
+    initModelServiceSchema(this.sql);
     initGuestSchema(this.sql);
+    initProbeSchema(this.sql);
     // scope: "owner" (app / browser) or "mcp" (an OAuth access token for a Claude / ChatGPT connector: /mcp only)
     try { this.sql.exec("ALTER TABLE sessions ADD COLUMN scope TEXT"); } catch { /* exists */ }
     try { Object.assign(this.usage, JSON.parse(String(raw.exec("SELECT v FROM kv WHERE k = 'usage'").toArray()[0]?.v ?? "{}"))); } catch { /* fresh */ }
@@ -525,8 +531,8 @@ export class Hub extends DurableObject<Env> {
     for (const ws of this.ctx.getWebSockets("host")) try { ws.send(JSON.stringify({ type: "watchers", n })); } catch {}
   }
   /** Owner clients that asked for status frames (?v=2) get the dashboard pushed instead of polling for it. */
-  pushStatus() {
-    const s = JSON.stringify({ $status: this.statusView() });
+  pushStatus(modelTest?: import("./model-probes").ProbeResult & {testId:string}) {
+    const s = JSON.stringify({ $status: { ...this.statusView(), model_test: modelTest } });
     for (const ws of this.ctx.getWebSockets("v2")) try { ws.send(s); } catch {}
   }
 
@@ -729,6 +735,10 @@ export class Hub extends DurableObject<Env> {
     if (who === "machine") { const ip = req.headers.get("cf-connecting-ip"); if (ip) this.machineIps.set(ip, Date.now()); }
     // a connector's OAuth token is for /mcp only: never the owner API (settings, machine key via /api/host/join, …)
     if (who !== "machine" && who.scope === "mcp") return json({ error: "forbidden" }, 403);
+    if (/^\/api\/model-services\/test(?:\/|$)/.test(p) || p.startsWith("/api/host/model-tests/")) {
+      return cloudModelProbe(this.sql, req, p, who === "machine", () => readModelServiceManifest(this.sql), () => this.get("status")?.hosts ?? [],
+        (testId, host) => this.toInbox({type:"model-probe",testId,host}), (r) => this.pushStatus(r));
+    }
     if (p.startsWith("/api/push/")) return this.push(p, req, who);
     const ga = await guestsAdmin(this.sql, req, url, who === "machine" ? "machine" : "owner");
     if (ga) return ga;
@@ -747,6 +757,10 @@ export class Hub extends DurableObject<Env> {
       const actor = who === "machine" ? (req.headers.get("x-noop-host") ?? "machine") : "owner";
       const rev0 = Number(this.sql.exec("SELECT COALESCE(MAX(rev), 0) AS n FROM files").one().n);
       const r = await handleFiles(this.sql, req, url, actor);
+      if (r && p === "/api/files/changes" && m === "GET" && req.headers.has("X-Noop-Model-Probes")) {
+        const pending = pendingModelProbe(this.sql, actor);
+        if (pending) r.headers.set("X-Noop-Model-Test", pending);
+      }
       if (r && m === "POST") { // tasks / decisions changed → MCP resources/updated
         const paths = this.sql.exec("SELECT path FROM files WHERE rev > ?", rev0).toArray().map((x) => String(x.path));
         const uris = new Set<string>();
@@ -921,6 +935,17 @@ export class Hub extends DurableObject<Env> {
       return json({ ok: true });
     }
 
+    if (p === "/api/model-services" || p === "/api/model-services/bindings" || p === "/api/host/model-services" || /^\/api\/host\/model-services\/[\w-]+$/.test(p)) {
+      return modelServiceApi({
+        sql: this.sql, token: this.env.HUB_TOKEN,
+        transaction: (fn) => this.ctx.storage.transactionSync(fn),
+        canBind: () => !!this.get("status")?.hosts?.some((h: { primary?: boolean; caps?: string[] }) => h.primary && h.caps?.includes("byok-v1")),
+        publish: (data, hash) => {
+          publishModelServices(this.sql, data, hash);
+          this.toInbox({ type: "model-services-changed" });
+        },
+      }, req, who === "machine" ? "machine" : "owner");
+    }
     // shared secrets (cloud/src/secrets.ts): the owner writes, only machines read values back
     if (p === "/api/secrets" && m === "GET") {
       return json({ secrets: this.sql.exec("SELECT name, updated FROM secrets ORDER BY name").toArray() });

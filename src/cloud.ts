@@ -9,8 +9,9 @@ import { basename, join } from "node:path";
 import { type Jwk, newVapidKeys } from "../cloud/src/push";
 import { ipAllowed, normalizeAllowList, parseAllowList } from "../cloud/src/ipallow";
 import { type Cfg, CODE, L, P, _commitPush, _pull, hostName, journal, locked, HOME_DIR } from "./core";
+import { runCloudModelProbe } from "./model-service-host";
 import { updateChannel } from "./channels";
-import { writeHubToml } from "./sync";
+import { modelSyncOnline, writeHubToml } from "./sync";
 import { build as telemetryBuild, telemetryEnabled } from "./telemetry";
 import { ensureWebClient } from "./webclient";
 import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setMirror, settingsView, status, cancelTask, setHostAuth, updateFleet } from "./server";
@@ -104,14 +105,25 @@ export function startCloudBridge(cfg: Cfg) {
   // pings are answered without waking it), then the items come over plain GETs, so the chat brain here gets an owner
   // message within milliseconds (the owner's model login never leaves this machine; only the message and the reply travel)
   let live = false, lastDrain = 0, draining = false, again = false;
+  const refreshModelServices = async () => {
+    const pulled = await locked(() => _pull({ force: true }));
+    if (!pulled || !modelSyncOnline(cfg.cloud.url)) throw new Error("Model service sync pending");
+  };
   const handle = async (it: any) => {
     if (it.type === "message") {
+      // A fresh daemon or a moved hub must know the owner's bindings before
+      // sending the first message to any provider. Leave the inbox unacked if offline.
+      if (!modelSyncOnline(cfg.cloud.url)) await refreshModelServices();
       const e = it.event as Event;
       const fresh = claimInboxMessage(seen, e.id); // redelivered (restart, Worker switch): already handled
       after = it.seq; saveCursor(); // before handling, so a restart mid-message doesn't replay it
       if (!fresh) return;
       appendEvent(e, { mirror: false }); // keep the local record (learning reads it); the cloud already has it
       await handleOwnerMessage(e.text, e.ref, false, { paths: e.attachments, key: e.id, fetch: (p) => cloudMedia(cfg, p), sentAt: e.ts, thread: e.thread, channel: e.channel });
+    } else if (it.type === "model-services-changed") {
+      await refreshModelServices();
+    } else if (it.type === "model-probe" && it.host === hostName(cfg)) {
+      void runCloudModelProbe(cfg, String(it.testId));
     } else if (it.type === "op" && it.op) {
       await applyOp(it.op);
     } else if (it.type === "cancel" && typeof it.id === "string") {

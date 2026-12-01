@@ -1,5 +1,6 @@
 import { describe, expect, open, test } from "nsh/test";
 import { createDemoHub, isDemo } from "./demo";
+import { modelTestError } from "./model-service-errors";
 
 describe("demo server", () => {
   test("demo addresses are recognised, real ones are not", () => {
@@ -76,5 +77,83 @@ describe("demo in the app", () => {
     await app.type("id:totp", "000000");
     await app.type("id:code", "DEMO2026");
     await app.waitFor("id:composer");
+  });
+});
+
+describe("model services", () => {
+  test("probe failures explain the recovery without exposing provider response text", () => {
+    expect(modelTestError("Model service HTTP 401")).toContain("permissions");
+    expect(modelTestError("Model service HTTP 404")).toContain("model ID");
+    expect(modelTestError("Model service HTTP 429")).toContain("quota");
+    expect(modelTestError("Invalid model response")).toContain("protocol");
+    expect(modelTestError("Test host is offline")).toContain("online machine");
+    expect(modelTestError("Model service HTTP 401: private-response-body").includes("private-response-body")).toBe(false);
+  });
+
+  test("demo keeps public records, checks bindings, and simulates host-specific tests", async () => {
+    const hub = createDemoHub({ pace: 0 });
+    const path = "/api/model-services";
+    const draft = { id: "example", name: "Example", protocol: "chat-completions", model: "custom", baseUrl: "https://gateway.example/v1", revision: 0 };
+    const saved = await hub.handle("PUT", path, { ...draft, apiKey: "demo-secret-marker" });
+    expect(saved.status).toBe(200);
+    expect(JSON.stringify(saved.data).includes("demo-secret-marker")).toBe(false);
+    expect(JSON.stringify((await hub.handle("GET", path)).data).includes("apiKey")).toBe(false);
+    expect((await hub.handle("PUT", path + "/bindings", { purpose: "member:dev", serviceId: draft.id })).status).toBe(400);
+    expect((await hub.handle("PUT", path + "/bindings", { purpose: "chat", serviceId: draft.id })).status).toBe(200);
+    expect((await hub.handle("DELETE", path, { id: draft.id, revision: 1 })).status).toBe(409);
+    const probe = await hub.handle("POST", path + "/test", { id: draft.id, revision: 1, host: "studio" });
+    expect(probe.status).toBe(202);
+    const { testId } = probe.data as { testId: string };
+    expect((await hub.handle("GET", path + "/test/" + testId)).data).toEqual({ state: "ok", host: "studio", model: "custom", ms: 860, simulated: true });
+    await hub.handle("PUT", path + "/bindings", { purpose: "chat", serviceId: null });
+    expect((await hub.handle("DELETE", path, { id: draft.id, revision: 1 })).status).toBe(200);
+  });
+
+  test("desktop saves a service with a write-only key and tests it on the selected host", async () => {
+    const app = await open("./App.tsx", { width: 1200, height: 800, platform: "macos", network: {}, storage: { "hub.url": "http://demo", "hub.token": "demo" } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-models");
+    await app.waitFor("id:model-service-team");
+    await app.press("id:model-service-new");
+    await app.type("id:model-service-name", "Example");
+    await app.type("id:model-service-base", "https://gateway.example/v1");
+    await app.type("id:model-service-model", "custom");
+    await app.type("id:model-service-key", "secret-for-demo-only");
+    await app.press("id:model-service-save");
+    await app.waitFor("id:model-service-test");
+    await app.press("id:model-service-test");
+    await app.waitFor("text:Simulated success");
+    await app.waitFor("text:860 ms");
+    expect(app.shows("text:Verification scope")).toBe(true);
+    await app.press("id:model-service-edit");
+    expect(app.value("id:model-service-key")).toBe("");
+    expect(JSON.stringify(app.storage()).includes("secret-for-demo-only")).toBe(false);
+  });
+
+  test("phone opens model services and offers compatible bindings for member tasks", async () => {
+    const app = await open("./App.tsx", { width: 390, height: 844, platform: "ios", network: {}, storage: { "hub.url": "http://demo", "hub.token": "demo" } });
+    await app.press("id:settings-top");
+    await app.press("id:settings-models");
+    await app.waitFor("id:model-service-team");
+    await app.press("id:binding-member:dev");
+    await app.waitFor("id:binding-use-team");
+    expect(app.shows("id:binding-use-dialog")).toBe(false);
+    await app.press("id:binding-default");
+    await app.press("id:model-service-team");
+    await app.press("id:model-service-edit");
+    const longName = "这是一个用来验证窄屏上模型服务名称和测试状态可以同时显示的团队网关";
+    await app.clear("id:model-service-name");
+    await app.type("id:model-service-name", longName);
+    await app.press("id:model-service-save");
+    await app.press("id:model-service-test");
+    await app.waitFor("text:Simulated success");
+    await app.press("id:model-service-back");
+    await app.waitFor("id:model-service-team >> text:Simulated pass");
+    expect(app.shows("id:model-service-dialog >> text:Untested")).toBe(true);
+    const row = app.layout("id:model-service-team")!;
+    const label = app.layout("id:model-service-team >> text:" + longName)!;
+    const badge = app.layout("id:service-status-team")!;
+    expect(label.width > 0 && badge.width > 0 && label.x + label.width <= badge.x + 1 && badge.x + badge.width <= row.x + row.width).toBe(true);
   });
 });

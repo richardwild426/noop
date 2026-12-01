@@ -7,6 +7,9 @@ import { machineName } from "./machine";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import * as sync from "./sync";
 import { recoverMemory, snapshotMemory } from "./integrity";
+import { readModelServiceManifest } from "./model-service-host";
+import { taskServiceCli } from "./model-runtime";
+import type { ModelServiceManifest } from "../cloud/src/model-services";
 import { BUILTIN_ROUTINES } from "./builtin-routines";
 
 /** Framework code (this repo, self-updating). */
@@ -193,7 +196,7 @@ export type TaskOpts = {
 export function hostCaps(cfg: Cfg): string[] {
   const os = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
   const clis = ["claude", "codex", "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
-  return [`os:${os}`, `host:${hostName(cfg)}`, `arch:${process.arch}`, ...clis, ...(cfg.host?.caps ?? [])];
+  return ["byok-v1", `os:${os}`, `host:${hostName(cfg)}`, `arch:${process.arch}`, ...clis, ...(cfg.host?.caps ?? [])];
 }
 
 /** One requirement; "a|b" means either cap will do (e.g. cli:bun|cli:node). */
@@ -226,18 +229,27 @@ export const setApprovalGate = (fn: (source: string) => boolean) => { approvalGa
 const optText = (v: unknown): string | undefined =>
   v === undefined || v === null ? undefined : Array.isArray(v) ? v.map(asText).join(",") : asText(v);
 
+/** Freeze the selected member service at assignment. Older hosts already honor requires. */
+export function memberServiceFields(agent: string, requires: string) {
+  const id = readModelServiceManifest().bindings[`member:${agent}`];
+  const caps = requires.split(",").map((item) => item.trim()).filter((item) => item && item !== "byok-v1");
+  if (id) caps.push("byok-v1");
+  return { model_service: id, requires: [...new Set(caps)].join(",") };
+}
+
 export function newTask(title: string, body = "", o: TaskOpts = {}): string {
   title = asText(title);
   body = asText(body);
   // followups are model-written JSON, so any of these can arrive as a list or a number instead of a string
   const requires = optText(o.requires), repo = optText(o.repo);
   const id = nextId("T", P("tasks"));
+  const agent = optText(o.agent) ?? "lead";
+  const binding = memberServiceFields(agent, [requires ?? "", ...repoRequires(repo)].join(","));
   // work the owner asked for (directly or via a delegated parent) never needs re-approval
   const folder = o.extra?.origin !== "owner" && approvalGate(o.source ?? "owner") ? "proposed" : "inbox";
   writeDoc(P("tasks", folder, `${id}.md`), {
-    id, title, agent: optText(o.agent) ?? "lead", cli: o.cli ?? "auto", host: optText(o.host) ?? "any",
-    // stored at creation so hosts without the repo checked out still know what it needs
-    requires: [...new Set([...(requires ?? "").split(","), ...repoRequires(repo)].map((x) => x.trim()).filter(Boolean))].join(","), prefer: o.prefer ?? "", weight: o.weight ?? "normal", repo: repo ?? "", priority: optText(o.priority) ?? "normal", source: o.source ?? "owner",
+    id, title, agent, ...binding, cli: o.cli ?? "auto", host: optText(o.host) ?? "any",
+    prefer: o.prefer ?? "", weight: o.weight ?? "normal", repo: repo ?? "", priority: optText(o.priority) ?? "normal", source: o.source ?? "owner",
     created: now(), ...(o.extra ?? {}),
   }, body || title);
   return id;
@@ -438,13 +450,26 @@ function yieldHeavy(meta: Record<string, string>, cfg: Cfg, myLoad: number, heav
     && heartPressure(h.stats) + 0.2 < myLoad && h.busy === 0);
 }
 
-export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true): string | null {
+/** Apply the bound task executor to every host comparison, including priority and load balancing. */
+export function taskPlacement(meta: Record<string, string>, manifest: ModelServiceManifest): Record<string, string> {
+  const purpose = `member:${meta.agent || "lead"}`;
+  const id = meta.model_service || manifest.bindings[purpose];
+  if (!id) return meta;
+  const service = manifest.services.find((s) => s.id === id);
+  // An upgraded host can surface a missing or incompatible service, without invoking a model.
+  const cli = service && service.protocol !== "chat-completions" ? taskServiceCli(service) : undefined;
+  const requires = [...new Set([...(meta.requires || "").split(","), "byok-v1", ...(cli ? [`cli:${cli}`] : [])].filter(Boolean))].join(",");
+  return { ...meta, model_service: id, requires, ...(cli ? { cli } : {}) };
+}
+
+export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, legacyAvailable = true): string | null {
   const caps = hostCaps(cfg);
+  const manifest = readModelServiceManifest(cfg);
   const rank: Record<string, number> = { urgent: 0, high: 1, normal: 2, low: 3 };
   const cands = list(P("tasks", "inbox"), /^T-.*\.md$/)
-    .map((p) => ({ p, m: readDoc(p).meta }))
+    .map((p) => ({ p, m: taskPlacement(readDoc(p).meta, manifest) }))
     // the planner decides where a task runs first; unplanned tasks wait for it (at most plan_wait_minutes)
-    .filter(({ m }) => (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk))
+    .filter(({ m }) => (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && (m.model_service || (legacyAvailable && chooseCli(m, cfg))) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk))
     .sort((a, b) => (rank[a.m.priority] ?? 2) - (rank[b.m.priority] ?? 2) || a.p.localeCompare(b.p));
   return cands[0]?.p ?? null;
 }
@@ -456,7 +481,12 @@ async function _claim(path: string, host: string): Promise<string | null> {
   const raw = readFileSync(path);
   const { meta, body } = readDoc(path);
   const dest = P("tasks", "active", `${meta.id}.md`);
-  writeDoc(dest, { ...meta, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
+  const cfg = loadConfig();
+  const placed = taskPlacement(meta, readModelServiceManifest(cfg));
+  const caps = hostCaps(cfg);
+  if (placed.model_service && !matches(placed, caps)) return null;
+  writeDoc(dest, { ...meta, ...(placed.model_service ? { model_service: placed.model_service, requires: [...new Set([...(meta.requires ?? "").split(",").filter(Boolean), "byok-v1"])].join(",") } : {}),
+    claimed_by: host, started: now(), host_caps: caps.join(",") }, body);
   unlinkSync(path);
   if (await _commitPush(`[${host}] claim ${meta.id}: ${meta.title}`)) return dest;
   // undo only our claim (other pending local results stay queued); after a lost race the pull already applied the winner
