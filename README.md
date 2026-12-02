@@ -29,19 +29,19 @@ You'll be asked to log in to your Cloudflare account once (the free plan is enou
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/richardwild426/noop/tree/main/deploy/cloudflare)
 
-The button copies this fork's email-login template to your GitHub account and deploys the Noop Worker and web client. Enable a sending domain or subdomain in Cloudflare Email Sending, then enter these three values in the deployment form.
+The button copies the deployment template to your GitHub account and deploys the Worker and web client from the latest `richardwild426/noop` release. This fork supports custom model URLs and API keys. Enable a sending domain or subdomain in Cloudflare Email Sending, then enter these three values in the deployment form.
 
 - `HUB_TOKEN`: a long random string, for example from `openssl rand -hex 32`. Keep it, the primary needs it.
 - `HUB_OWNER_EMAIL` is the owner's sign-in address. On Workers Free, verify it as a destination address in Cloudflare Email Service.
 - `HUB_MAIL_FROM` is the address that sends login codes, such as `noop@notify.example.com`. Use your own enabled sending domain.
 
-Then connect the primary with your Worker address and that token:
+Connect an always-on Mac or Linux machine to that Worker. The installer gets the fork's model runner for the primary.
 
 ```bash
-curl -fsSL https://huacnlee.github.io/noop/install.sh | bash -s -- --primary https://noop.<you>.workers.dev --token <HUB_TOKEN>
+curl -fsSL https://raw.githubusercontent.com/richardwild426/noop/main/install.sh | bash -s -- --primary https://noop.<you>.workers.dev --token <HUB_TOKEN>
 ```
 
-Before the first sign-in, run `noop 2fa setup` on the primary and confirm the authenticator code. The button deploys the latest upstream Noop release by default. For SMTP, codes from the primary, or a pinned release, see the [deployment guide](deploy/cloudflare/README.md).
+Before the first sign-in, run `noop 2fa setup` on the primary and confirm the authenticator code. For additional machines running custom models, existing installations, SMTP, codes from the primary, or a pinned release, see the [deployment guide](deploy/cloudflare/README.md).
 
 On macOS, install from a terminal in your logged-in desktop session. Noop starts at login using a launchd agent and prevents idle sleep while running. Keep the primary Mac logged in and awake; sleep, logout or closing the lid pauses scheduling and chat processing until it returns. The same `--primary` command works on both platforms.
 

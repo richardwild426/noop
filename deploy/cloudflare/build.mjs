@@ -1,12 +1,12 @@
 // Downloads the Noop release this Worker runs: the Worker source (cloud/ and the app/ modules it imports) and the
 // prebuilt web client, checked against the release's sha256sums. Runs on Cloudflare Workers Builds (Node + tar).
-// NOOP_VERSION picks a release tag (e.g. v1.0.10); the default is the latest release.
+// NOOP_REPO overrides the fork; NOOP_VERSION pins a release tag instead of following its latest release.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const REPO = process.env.NOOP_REPO ?? "huacnlee/noop";
+const REPO = process.env.NOOP_REPO ?? "richardwild426/noop";
 const OUT = "noop";
 
 async function get(url) {
@@ -28,7 +28,7 @@ function untar(file, dir, strip = 0) {
 }
 
 const tag = process.env.NOOP_VERSION || (await latestTag());
-console.log(`Noop ${tag}`);
+console.log(`Building ${REPO}@${tag}`);
 rmSync(OUT, { recursive: true, force: true });
 mkdirSync(OUT, { recursive: true });
 

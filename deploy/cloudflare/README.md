@@ -4,7 +4,7 @@
 
 This template deploys your own Noop Worker: the coordination plane your machines sync through, and the web client you open in a browser. It runs in your Cloudflare account, and the free plan is enough.
 
-The build downloads the latest release from `huacnlee/noop` by default. To deploy a release from your fork, set the build variables `NOOP_REPO` to its GitHub owner/repository and `NOOP_VERSION` to its release tag. The tag must contain the Worker source and the release must provide `noop-web.tar.gz` and `sha256sums`. Use a primary running the same release. The install command below uses upstream Noop.
+The build uses the latest `richardwild426/noop` release. The Worker source and web client come from the same tag, and the release must include `noop-web.tar.gz` and `sha256sums`. To pin a version, set the Workers Builds variable `NOOP_VERSION` to a release tag. To use another repository, set `NOOP_REPO` to its GitHub owner/repository and install its model runner on your machines too.
 
 ## Steps
 
@@ -17,17 +17,27 @@ The build downloads the latest release from `huacnlee/noop` by default. To deplo
 4. On an always-on macOS or Linux machine, connect it as the primary:
 
    ```bash
-   curl -fsSL https://huacnlee.github.io/noop/install.sh | bash -s -- --primary https://noop.<you>.workers.dev --token <HUB_TOKEN>
+   curl -fsSL https://raw.githubusercontent.com/richardwild426/noop/main/install.sh | bash -s -- --primary https://noop.<you>.workers.dev --token <HUB_TOKEN>
    ```
 
 5. Run `noop 2fa setup` on the primary and confirm the six digits from your authenticator. Open the Worker URL, enter the owner email and request a login code. Sign in with the eight-character code from the email and the six digits from the authenticator.
+
+Use the same fork installer on each additional macOS or Linux machine that will run custom models. Pass the Worker URL as its only argument to join the fleet.
+
+### Existing upstream installations
+
+The fork installer recognizes a checkout from `huacnlee/noop` and stops before updating it. To migrate, run `noop stop`, move the application checkout printed by the installer to a new backup path, and rerun the fork installer. Keep the rest of your Noop home directory, including data and machine settings, in place. The backup retains your old checkout and any local changes.
 
 ## Email login codes
 
 To enable Cloudflare email delivery on an existing Worker, add or update `HUB_MAIL_FROM` in **Settings → Variables and Secrets** after setting up the sender and recipient above. If you have configured `HUB_SMTP`, Noop uses that provider first.
 
-For a fresh deployment using SMTP or codes from the primary, the [upstream two-field template](https://deploy.workers.cloudflare.com/?url=https://github.com/huacnlee/noop/tree/main/deploy/cloudflare) asks only for the machine token and owner email. For SMTP, add `HUB_SMTP` as a Worker secret containing `{"host":"smtp.example.com","port":465,"secure":true,"user":"...","pass":"...","from":"..."}`. With no sender configured, request a code on the sign-in page and run `noop login` on the primary to read it.
+To install this fork using SMTP or codes from the primary, run the fork installer in step 4 with just `--primary` to deploy from the host using Wrangler. Set `HUB_OWNER_EMAIL` in the Worker's settings. For SMTP delivery, also set `HUB_SMTP` to `{"host":"smtp.example.com","port":465,"secure":true,"user":"...","pass":"...","from":"..."}`. For codes from the primary, leave both sender secrets unset, set up 2FA, request a code on the sign-in page and run `noop login` on the primary to read it.
+
+The [upstream two-field template](https://deploy.workers.cloudflare.com/?url=https://github.com/huacnlee/noop/tree/main/deploy/cloudflare) deploys upstream Noop and asks for the machine token and owner email.
 
 ## Updates
 
-A new Noop release does not reach this Worker by itself. To update, open the Worker in the Cloudflare dashboard and retry its latest build, or push any commit to your copy of this template. Or run `bunx wrangler login` once on the primary: it then redeploys the Worker on each Noop update, as installs from `install.sh --primary` do.
+If you deployed with an older button, your copied template keeps its original build settings. To switch its release source to this fork, set `NOOP_REPO=richardwild426/noop` in Workers Builds and rebuild. If `NOOP_VERSION` is set, choose a release tag from this fork or clear it to follow the latest release.
+
+To update the Worker to a newer release, retry the build in the Cloudflare dashboard or push a commit to your copy of this template. If you pinned a tag, update `NOOP_VERSION` first. The host installer tracks the fork's `main` branch. If the deployment host is also signed in with Wrangler, Noop can redeploy that checkout's Worker and release web client after an update.

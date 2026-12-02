@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
 # Noop installer (Linux / macOS)
-#   a machine (the default; joins your Noop):  curl -fsSL https://huacnlee.github.io/noop/install.sh | bash -s -- [<noop-url>]
-#   the first machine, once (the primary):     curl -fsSL https://huacnlee.github.io/noop/install.sh | bash -s -- --primary
-#   a guest on a shared machine:               curl -fsSL https://huacnlee.github.io/noop/install.sh | bash -s -- --guest <noop-url> <code>
+#   a machine (the default; joins your Noop):  curl -fsSL https://raw.githubusercontent.com/richardwild426/noop/main/install.sh | bash -s -- [<noop-url>]
+#   the first machine, once (the primary):     curl -fsSL https://raw.githubusercontent.com/richardwild426/noop/main/install.sh | bash -s -- --primary
+#   a guest on a shared machine:               curl -fsSL https://raw.githubusercontent.com/richardwild426/noop/main/install.sh | bash -s -- --guest <noop-url> <code>
 #                                              (the line `noop guest invite <label>` prints; no login, no machine key)
 set -euo pipefail
 
 HOME_DIR="${NOOP_HOME:-$([ -d "$HOME/.agent-hub" ] && [ ! -d "$HOME/.noop" ] && echo "$HOME/.agent-hub" || echo "$HOME/.noop")}"
 APP="$HOME_DIR/app"
-REPO="https://github.com/huacnlee/noop.git"
+REPO="https://github.com/richardwild426/noop.git"
 LOG="$HOME_DIR/install.log"
-mkdir -p "$HOME_DIR" && : > "$LOG"
 
 if [ -t 1 ]; then B=$'\e[1m'; D=$'\e[2m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'; else B= D= G= Y= R= N=; fi
 step() { printf "  %s%-30s%s" "$D" "$1" "$N"; }
@@ -31,11 +30,20 @@ trap on_fail ERR
 printf "\n%sNoop%s — your own AI team\n\n" "$B" "$N"
 
 step "git";  command -v git >/dev/null || { printf "%s✗%s install git first\n" "$R" "$N"; exit 1; }; ok
+if [ -e "$APP/.git" ]; then
+  origin_url=$(git -C "$APP" config --get remote.origin.url | tr '[:upper:]' '[:lower:]' || true)
+  upstream_origin='^((https?|git|ssh)://([^/]*@)?github\.com(:[0-9]+)?/|(git@)?github\.com:)huacnlee/noop(\.git)?/?$'
+  if [[ $origin_url =~ $upstream_origin ]]; then
+    printf 'This checkout uses huacnlee/noop. To switch to the BYOK fork, run noop stop, move %s to a new backup path, then rerun this installer. Keep your Noop data and configuration in place.\n' "$APP" >&2
+    exit 1
+  fi
+fi
+mkdir -p "$HOME_DIR" && : > "$LOG"
 step "bun";  if ! command -v bun >/dev/null; then run bash -c "curl -fsSL https://bun.sh/install | bash"; export PATH="$HOME/.bun/bin:$PATH"; else run bun upgrade; fi; ok "$(bun --version)"
 step "Noop"
 # Rerunning updates the checkout: local edits (a medic's hotfix) are stashed, not lost, and a global
 # pull.rebase=true must not turn the fast-forward into a rebase that refuses a dirty tree.
-if [ -d "$APP/.git" ]; then
+if [ -e "$APP/.git" ]; then
   [ -z "$(git -C "$APP" status --porcelain --untracked-files=no)" ] || run git -C "$APP" stash push -q -m "install: local edits before update"
   run git -C "$APP" pull -q --ff-only --no-rebase || true
 else run git clone -q "$REPO" "$APP"; fi

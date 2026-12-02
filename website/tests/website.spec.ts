@@ -3,6 +3,7 @@ import { expect, test } from '@playwright/test';
 
 const site = 'https://huacnlee.github.io/noop';
 const primaryCommand = `curl -fsSL ${site}/install.sh | bash -s -- --primary`;
+const forkPrimary = 'curl -fsSL https://raw.githubusercontent.com/richardwild426/noop/main/install.sh | bash -s -- --primary https://noop.<you>.workers.dev --token <HUB_TOKEN>';
 
 test('English and Chinese routes keep correct links, language and metadata', async ({ page }) => {
   const errors: string[] = [];
@@ -112,6 +113,8 @@ test('one-click deploy links to the fork template and explains the settings in b
     const panel = page.getByRole('tabpanel');
     await expect(panel.getByRole('link', { name: deploy })).toHaveAttribute('href', `https://deploy.workers.cloudflare.com/?url=${template}`);
     await expect(panel.getByRole('link', { name: source })).toHaveAttribute('href', template);
+    await expect(panel.getByRole('link', { name: /Read the installer|查看安装脚本/ })).toHaveAttribute('href', 'https://github.com/richardwild426/noop/blob/main/install.sh');
+    await expect(panel.locator('code')).toHaveText(forkPrimary);
     await expect(panel).toContainText(/HUB_TOKEN.*HUB_OWNER_EMAIL.*HUB_MAIL_FROM/);
   }
 });
@@ -127,7 +130,7 @@ test('tabs switch with mouse and keyboard and copy the chosen command', async ({
   await page.keyboard.press('ArrowRight');
   await expect(page.getByRole('tab', { name: 'One-click deploy', exact: true })).toBeFocused();
   await page.locator('[data-copy="command-cloudflare-0"]').click();
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`curl -fsSL ${site}/install.sh | bash -s -- --primary https://noop.<you>.workers.dev --token <HUB_TOKEN>`);
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(forkPrimary);
   await page.keyboard.press('Tab');
   await page.getByRole('tab', { name: 'One-click deploy', exact: true }).focus();
   await page.keyboard.press('ArrowRight');
