@@ -71,6 +71,7 @@ import { attachmentName, isDoc, isImage } from "./files";
 import { parseHubMarkdown } from "./markdown";
 import { messageTags, taskTagId } from "./message-tags";
 import { type Channel, channelDigest, sortChannels } from "./channels";
+import { briefItems, briefLabel, briefStart, briefUnread } from "./briefing";
 import { isRead, markRead, unreadEvents, toggleMessageRead, type MessageReadState as ReadState } from "./read";
 import { keepMainWindow, setupTray, type TrayChat } from "./tray";
 import { createTimelineWindow } from "./timeline";
@@ -78,8 +79,6 @@ import { ShellUpdate } from "./shell-update";
 import { CHECK_EVERY_MS, createUpdates, shellLine, type ShellInfo, type UpdateState } from "./update";
 import {
   alpha,
-  avatarIdentity,
-  avatarInitials,
   colors,
   focusRing,
   hovered,
@@ -95,7 +94,9 @@ import {
   Button,
   composerGlass,
   corner,
+  fill,
   menuGlass,
+  iosGlass,
   Count,
   glass,
   IconButton,
@@ -889,6 +890,8 @@ function ImagePager(props: { urls: string[]; start: () => number; onClose: () =>
 /** The report open in the chat's reader pane: one at a time, shared by every file card in the timeline. */
 type DocRef = { src: string; name: string; at?: string };
 const reading = signal<DocRef | null>(null);
+/** The Briefing is open in the reader's place (desktop side panel, phone sheet). */
+const briefOpen = signal(false);
 /** The page the reader belongs to (a channel or a task); a report opened on one page never shows on another. */
 const readerAt = signal("");
 /** Report bodies already fetched, so reopening or switching back is instant. Bounded, newest kept; a failed one loads again when reopened or retried. */
@@ -1059,6 +1062,63 @@ function SentCheck() {
       style={{ width: 14, height: 16, alignItems: "center", justifyContent: "center", opacity: fade }}
     >
       <Icon name="check" size={14} weight={2.2} tint={colors.muted} />
+    </View>
+  );
+}
+
+type SendState = "sending" | "sent" | "failed";
+/** How long the floating status stays once the message is sent (or failed), fade-out included. */
+const SEND_STATUS_MS = 1600;
+/**
+ * Above the composer while the reader is up in the history: 发送中… turns into 已发送, then fades away.
+ * Glass like the back-to-bottom pill; it rises in, and the check pops in when the hub confirms.
+ */
+function SendStatusPill(props: { state: SendState }) {
+  const still = reduceMotion();
+  const show = createAnimatedValue(still ? 1 : 0);
+  const rise = createAnimatedValue(still ? 0 : 8);
+  if (!still) {
+    show.timing(1, { duration: 180, easing: "easeOut" });
+    rise.timing(0, { duration: 220, easing: "easeOut" });
+  }
+  const pop = createAnimatedValue(0);
+  let fadeTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(fadeTimer));
+  effect(() => {
+    const st = props.state;
+    if (st === "sending") return;
+    untracked(() => {
+      if (st === "sent") pop.timing(1, { duration: still ? 0 : 200, easing: "easeOut" });
+      clearTimeout(fadeTimer);
+      fadeTimer = setTimeout(() => show.timing(0, { duration: still ? 0 : 260, easing: "easeIn" }), SEND_STATUS_MS - 300);
+    });
+  });
+  const tint = () => (props.state === "failed" ? colors.danger : colors.text);
+  return (
+    <View
+      testID="send-status"
+      accessibilityLabel={props.state === "sending" ? L("Sending…", "发送中…") : props.state === "sent" ? L("Sent", "已发送") : L("Failed to send", "发送失败")}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        height: 32,
+        paddingHorizontal: 14,
+        ...glass(colors.surface, 16),
+        backgroundColor: platform.os === "linux" || (platform.os === "android" && Number(platform.version) < 31) ? colors.surface : alpha(colors.surface, 0.25),
+        borderWidth: platform.os === "ios" || platform.os === "macos" ? 0 : 1,
+        boxShadow: "0 4px 16px rgba(0,0,0,0.08)",
+        opacity: show,
+        transform: [{ translateY: rise }],
+      }}
+    >
+      <If when={props.state === "sent"}>
+        <View style={{ opacity: pop, transform: [{ scale: pop }] }}><Icon name="check" size={14} weight={2.2} tint={colors.text} /></View>
+      </If>
+      <If when={props.state === "failed"}><Icon name="close" size={14} tint={colors.danger} /></If>
+      <Text style={{ fontSize: 13, fontWeight: "500", color: tint() }}>
+        {props.state === "sending" ? L("Sending…", "发送中…") : props.state === "sent" ? L("Sent", "已发送") : L("Failed to send", "发送失败")}
+      </Text>
     </View>
   );
 }
@@ -1562,6 +1622,85 @@ const STEP_OF = (): Record<string, [IconName, string]> => ({
   decision: ["pause", colors.warn], retry: ["replace", colors.muted], followup: ["plus", colors.muted],
   delegated: ["layers", colors.info], judge: ["sliders", colors.muted], edit: ["document", colors.muted],
 });
+
+const BRIEF_CURSOR = (hub: Hub) => `hub.briefCursor:${hub.cfg.url}`;
+/** The Briefing: the conclusions worth reading, oldest first, opened where reading stopped. What scrolls into view is
+ * read here and in the chat alike (one read state); the cursor keeps the place once everything is read. */
+function BriefingPane(props: { hub: Hub; reads: MessageReads; onClose: () => void }) {
+  const items = computed(() => briefItems(props.hub.events()));
+  const unread = computed(() => briefUnread(items(), props.reads.state()).length);
+  const rated = signal<Record<string, boolean>>({});
+  let list: { scrollToIndex: (o: { index: number; viewOffset?: number; animated?: boolean }) => void } | undefined;
+  let placed = false;
+  const place = (cursor: string | null) => {
+    if (placed || !list || !untracked(items).length) return;
+    placed = true;
+    const index = briefStart(untracked(items), untracked(props.reads.state), cursor);
+    setTimeout(() => list?.scrollToIndex({ index, viewOffset: 12, animated: false }), 0);
+  };
+  const rate = (e: HubEvent, useful: boolean) => {
+    rated.update((m) => ({ ...m, [e.id]: useful }));
+    void props.hub.api("POST", "/api/briefing/feedback", { agent: e.brief?.agent, useful }).catch(() => {});
+  };
+  return (
+    <View testID="briefing" style={{ flex: 1, backgroundColor: colors.background }}>
+      <View style={{ height: size.bar, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 16, borderBottomWidth: 0.5, borderBottomColor: colors.border }}>
+        <Icon name="briefing" size={16} tint={colors.muted} />
+        <Text style={{ fontSize: 15, fontWeight: "600", color: colors.text }}>{L("Briefing", "重点")}</Text>
+        <Text testID="briefing-unread" style={{ fontSize: 13, color: unread() ? colors.info : colors.faint }}>
+          {unread() ? L(`${unread()} unread`, `未读 ${unread()} 条`) : L("All read", "已读完")}
+        </Text>
+        <View style={{ flex: 1 }} />
+        <IconButton icon="close" label={L("Close", "关闭")} onPress={props.onClose} testID="briefing-close" />
+      </View>
+      <If when={items().length} else={<View style={{ padding: 24 }}><Text style={{ fontSize: 14, color: colors.muted }}>{L("Nothing yet. Results you ask for and cards waiting on you collect here.", "还没有内容。你问过的事的结果和待你决定的卡片会收在这里。")}</Text></View>}>
+        <List
+          testID="briefing-list"
+          style={{ flex: 1 }}
+          each={items()}
+          keyExtractor={(e) => e.id}
+          estimatedItemSize={140}
+          viewabilityConfig={{ minimumViewTime: 300 }}
+          ref={(r) => { list = r as typeof list; void Storage.getItem(BRIEF_CURSOR(props.hub)).then((c) => place(c), () => place(null)); }}
+          onViewableItemsChange={({ viewableItems }) => {
+            const seen = viewableItems.map((t) => t.item as HubEvent);
+            if (!seen.length) return;
+            props.reads.read(seen, true);
+            void Storage.setItem(BRIEF_CURSOR(props.hub), seen[seen.length - 1].id).catch(() => {});
+          }}
+          contentStyle={{ paddingVertical: 12, paddingHorizontal: 16 }}
+        >
+          {(e: () => HubEvent) => {
+            const b = () => e().brief!;
+            const read = () => isRead(e(), props.reads.state());
+            return (
+              <View testID={`brief-${e().id}`} style={{ gap: 6, paddingVertical: 12, borderBottomWidth: 0.5, borderBottomColor: colors.border }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Avatar from={e().from} small />
+                  <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text }}>{displayName(e().from)}</Text>
+                  <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{clock(e().ts)}</Text>
+                  <If when={!read()}><View accessibilityLabel={L("Unread", "未读")} style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.info }} /></If>
+                  <View style={{ flex: 1 }} />
+                  <Badge size="sm" label={briefLabel(b(), L)} variant={b().tag === "decide" ? "warn" : b().tag === "flag" ? (b().reason === "milestone" ? "info" : "danger") : "accent"} />
+                </View>
+                <If when={b().tag === "flag" && b().why}><Text style={{ fontSize: 13, color: colors.muted }}>{b().why}</Text></If>
+                <View selectable><Rich text={e().text} /></View>
+                <Each of={e().attachments ?? []}>{(a) => <Media hub={props.hub} path={a()} siblings={e().attachments} />}</Each>
+                <If when={b().tag === "flag" && b().agent}>
+                  {/* the ghost buttons' padding is pulled back so their labels line up with the text */}
+                  <View style={{ flexDirection: "row", gap: 8, marginTop: 2, marginLeft: -9 }}>
+                    <Button size="sm" variant="ghost" label={L("Useful", "有用")} checked={rated()[e().id] === true} onPress={() => rate(e(), true)} testID={`brief-useful-${e().id}`} />
+                    <Button size="sm" variant="ghost" label={L("Not important", "不重要")} checked={rated()[e().id] === false} onPress={() => rate(e(), false)} testID={`brief-noise-${e().id}`} />
+                  </View>
+                </If>
+              </View>
+            );
+          }}
+        </List>
+      </If>
+    </View>
+  );
+}
 
 /** "11-02 16:34", or "16:34" today. */
 function clock(iso: string): string {
@@ -2587,14 +2726,6 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; reads: MessageReads
   const sep = () => <MenuSep />;
   /** A group of rows on Android's sheet. */
   const group = () => colors.surface;
-  const initials = () => avatarInitials(account());
-  /** The account's identity: its initials on a soft tint of its own stable hue, with a hairline of the same hue. */
-  const avatar = (box: number, testID?: string) => (
-    <View testID={testID} style={{ width: box, height: box, borderRadius: box / 2, flexShrink: 0, alignItems: "center", justifyContent: "center",
-      borderWidth: 1, borderColor: avatarIdentity(account() || "?").border, backgroundColor: avatarIdentity(account() || "?").background }}>
-      <Text style={{ fontSize: Math.round(box * (initials().length > 1 ? 0.38 : 0.44)), fontWeight: "600", color: avatarIdentity(account() || "?").foreground }}>{initials()}</Text>
-    </View>
-  );
   /** The current appearance's segment: a raised field (iOS shows the system menu's checks instead). */
   const selectedSegment = (): ViewStyle => ({ backgroundColor: colors.field, boxShadow: "0 1px 2px rgba(0,0,0,0.14)" });
   /** One of the two appearances, as a segment whose raised thumb marks the current one. */
@@ -2620,10 +2751,9 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; reads: MessageReads
     </MenuItem>
   );
   const menuLabel = () => L("Account menu", "用户菜单");
-  const triggerStyle = (): ViewStyle => ({ width: "100%", flexDirection: "row", alignItems: "center", gap: 8, minHeight: touch ? 44 : 40, paddingLeft: 8, paddingRight: 10, borderRadius: radius.control, borderCurve: "continuous" });
+  const triggerStyle = (): ViewStyle => ({ width: "100%", flexDirection: "row", alignItems: "center", gap: 8, minHeight: touch ? 44 : 36, paddingLeft: 10, paddingRight: 10, borderRadius: radius.control, borderCurve: "continuous" });
   const triggerContent = () => <>
-    {avatar(touch ? 28 : 24, "user-avatar")}
-    <Text testID="user-account" style={{ flex: 1, fontSize: 13, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{account() || L("Account", "账户")}</Text>
+    <Text testID="user-account" style={{ flex: 1, fontSize: 13, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>{account() || L("Account", "账户")}</Text>
     <Icon name="chevron-up" size={12} tint={colors.faint} />
   </>;
   if (ios) {
@@ -2650,7 +2780,6 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; reads: MessageReads
         >
           <View onLayout={({ bounds }) => height.set(Math.ceil(bounds.size.height))} style={{ gap: 22, paddingTop: 28, paddingBottom: 4 }}>
             <View testID="user-sheet" style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 20, paddingTop: 4 }}>
-              {avatar(48, "user-menu-avatar")}
               <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                 <Text style={{ fontSize: 20, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{account() || L("Account", "账户")}</Text>
                 <If when={email()}>
@@ -2713,7 +2842,6 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; reads: MessageReads
     >
       <View>
       <View style={{ ...(touch ? {} : { minWidth: 254 }), flexDirection: "row", alignItems: "center", gap: touch ? 12 : 10, paddingHorizontal: m.padX, paddingTop: touch ? 12 : 6, paddingBottom: touch ? 24 : 7 }}>
-        {avatar(m.avatar, "user-menu-avatar")}
         <View style={{ flex: 1, minWidth: 0, gap: touch ? 4 : 1 }}>
           <Text style={{ fontSize: m.name, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{account() || L("Account", "账户")}</Text>
           <If when={email()}>
@@ -2947,11 +3075,11 @@ function Dropdown(props: { label: string; hideLabel?: boolean; value: string; op
           testID={props.testID}
           accessibilityLabel={`${props.label}${L(": ", "：")}${props.value}`}
           hoverStyle={hovered()}
-          style={{ flexDirection: "row", alignItems: "center", gap: 6, height: 34, paddingLeft: 11, paddingRight: 9, borderRadius: radius.control, borderCurve: "continuous", borderWidth: 1, borderColor: surfaceEdge(), backgroundColor: colors.surface }}
+          style={{ flexDirection: "row", alignItems: "center", gap: 6, height: size.controlSm + 4, paddingLeft: 10, paddingRight: 8, borderRadius: radius.control, borderCurve: "continuous", borderWidth: 0.5, borderColor: alpha(colors.text, 0.14), backgroundColor: alpha(colors.text, fill.rest / 2) }}
         >
-          <If when={!props.hideLabel}><Text style={{ fontSize: 13, color: colors.faint }}>{props.label}</Text></If>
-          <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text }}>{props.value}</Text>
-          <Icon name="chevron-down" size={12} tint={colors.muted} />
+          <If when={!props.hideLabel}><Text style={{ fontSize: 12, color: colors.faint }}>{props.label}</Text></If>
+          <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>{props.value}</Text>
+          <Icon name="chevron-down" size={11} tint={colors.muted} />
         </View>
       }
     >
@@ -3318,14 +3446,14 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
   const { view, error, save } = props.settings;
   props.settings.load();
   const eff = () => view()?.effective;
-  const row = (): ViewStyle => ({ gap: 12, paddingHorizontal: 16, paddingVertical: 14, borderTopWidth: 0.5, borderTopColor: cardEdge() });
+  const row = (): ViewStyle => ({ gap: 12, paddingHorizontal: 14, paddingVertical: 11, borderTopWidth: 0.5, borderTopColor: cardEdge() });
   const chips: ViewStyle = { flexDirection: "row", flexWrap: "wrap", gap: 6 };
 
   const tab = props.settings.tab;
   const on = (k: SettingsTab) => tab() === k;
   return (
     <View style={{ flex: 1, flexDirection: "row" }}>
-      <View testID="settings-nav" role="tablist" style={{ width: 208, gap: 2, paddingHorizontal: 10, paddingVertical: 20, borderRightWidth: 0.5, borderRightColor: surfaceEdge() }}>
+      <View testID="settings-nav" role="tablist" style={{ width: 200, gap: 1, paddingHorizontal: 10, paddingVertical: 16, borderRightWidth: 0.5, borderRightColor: surfaceEdge() }}>
         <Each of={[...SETTINGS_TABS()]}>
           {(x) => (
             <View
@@ -3335,16 +3463,16 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
               accessibilityState={{ selected: on(x()[0]) }}
               onPress={() => tab.set(x()[0])}
               hoverStyle={on(x()[0]) ? undefined : hovered()}
-              style={{ flexDirection: "row", alignItems: "center", gap: 10, height: 36, paddingHorizontal: 10, borderRadius: 8, backgroundColor: on(x()[0]) ? colors.raised : undefined }}
+              style={{ flexDirection: "row", alignItems: "center", gap: 9, height: 32, paddingHorizontal: 10, borderRadius: corner.item, borderCurve: "continuous", backgroundColor: on(x()[0]) ? alpha(colors.text, fill.selected) : undefined }}
             >
-              <Icon name={x()[2]} size={16} tint={on(x()[0]) ? colors.text : colors.muted} />
-              <Text style={{ fontSize: 14.5, fontWeight: on(x()[0]) ? "600" : "400", color: on(x()[0]) ? colors.text : colors.muted }}>{x()[1]}</Text>
+              <Icon name={x()[2]} size={15} tint={on(x()[0]) ? colors.text : colors.muted} />
+              <Text style={{ fontSize: 13.5, fontWeight: on(x()[0]) ? "500" : "400", color: on(x()[0]) ? colors.text : colors.muted }}>{x()[1]}</Text>
             </View>
           )}
         </Each>
       </View>
     <Scroll style={{ flex: 1 }}>
-      <View style={{ width: "100%", maxWidth: size.column, alignSelf: "center", gap: 28, paddingHorizontal: props.wide ? 32 : 16, paddingTop: props.wide ? 28 : 18, paddingBottom: 48 }}>
+      <View style={{ width: "100%", maxWidth: 720, alignSelf: "center", gap: 28, paddingHorizontal: props.wide ? 36 : 16, paddingTop: props.wide ? 28 : 18, paddingBottom: 48 }}>
         <If when={error()}>
           <Text testID="settings-note" style={{ alignSelf: "flex-end", fontSize: 13.5, color: error() ? colors.danger : colors.up }}>{error()}</Text>
         </If>
@@ -3364,13 +3492,13 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
                         <Avatar from={a().id} />
                         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                           <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-                            <Text style={{ fontSize: 15.5, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{displayName(a().id)}</Text>
+                            <Text style={{ fontSize: 14.5, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{displayName(a().id)}</Text>
                             <If when={displayName(a().id) !== a().id}>
                               <Text style={{ fontFamily: MONO, fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{a().id}</Text>
                             </If>
                           </View>
                           <If when={a().about}>
-                            <Text testID={`member-about-${a().id}`} style={{ fontSize: 13.5, lineHeight: 19, color: colors.muted, numberOfLines: 2 }}>{a().about}</Text>
+                            <Text testID={`member-about-${a().id}`} style={{ fontSize: 12.5, lineHeight: 18, color: colors.muted, numberOfLines: 2 }}>{a().about}</Text>
                           </If>
                         </View>
                       </View>
@@ -3405,13 +3533,13 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
                     <SettingsItem first={i() === 0} style={{ flexDirection: "row", alignItems: "center" }}>
                       <View style={{ flex: 1, gap: 3 }}>
                         <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-                          <Text style={{ fontSize: 15.5, fontWeight: "500", color: r().enabled ? colors.text : colors.faint }}>{r().name}</Text>
+                          <Text style={{ fontSize: 14.5, fontWeight: "500", color: r().enabled ? colors.text : colors.faint }}>{r().name}</Text>
                           <If when={r().agent}>
                             <Text style={{ fontSize: 12.5, color: colors.faint }}>{e().agents.find((a) => a.id === r().agent)?.title ?? r().agent}</Text>
                           </If>
                         </View>
                         <If when={r().desc}>
-                          <Text testID={`routine-desc-${r().name}`} style={{ fontSize: 13, lineHeight: 18, color: colors.muted }}>{r().desc}</Text>
+                          <Text testID={`routine-desc-${r().name}`} style={{ fontSize: 12.5, lineHeight: 18, color: colors.muted }}>{r().desc}</Text>
                         </If>
                       </View>
                       <Dropdown
@@ -3436,17 +3564,17 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
 
               <If when={on("parallel")}>
               <Group title={L("Parallelism", "并行")}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 16, paddingVertical: 14 }}>
-                  <Text style={{ flex: 1, fontSize: 15.5, color: colors.text }}>{L("Tasks each machine runs at once", "每台机器同时运行的任务数")}</Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 14, paddingVertical: 11 }}>
+                  <Text style={{ flex: 1, fontSize: 14.5, color: colors.text }}>{L("Tasks each machine runs at once", "每台机器同时运行的任务数")}</Text>
                   <ParallelInput value={e().max_parallel ?? 2} onChange={(value) => save(patches.maxParallel(value))} />
                 </View>
               </Group>
               <If when={(e().hosts ?? []).length > 0}>
               <Group title={L("Machine priority", "机器优先级")} hint={PRIORITY_HINT()}>
                 <HostPriorityRows hosts={e().hosts ?? []} save={save} row={(host, _i, input, primary) => (
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 16, paddingVertical: 14 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 14, paddingVertical: 11 }}>
                     <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8 }}>
-                      <Text style={{ flexShrink: 1, fontSize: 15.5, color: colors.text, numberOfLines: 1 }}>{host}</Text>
+                      <Text style={{ flexShrink: 1, fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{host}</Text>
                       <If when={primary}><PrimaryBadge host={host} /></If>
                     </View>
                     {input}
@@ -3500,10 +3628,10 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
           <LangChoices />
         </Group>
         <Group title={L("Account", "账号与连接")} hint={L("You stay signed in on this device and reconnect automatically next time.", "登录状态保存在这台设备上，下次打开自动连接。")}>
-          <View style={{ flexDirection: props.wide ? "row" : "column", alignItems: props.wide ? "center" : "stretch", gap: 10, paddingHorizontal: 16, paddingVertical: 14 }}>
+          <View style={{ flexDirection: props.wide ? "row" : "column", alignItems: props.wide ? "center" : "stretch", gap: 10, paddingHorizontal: 14, paddingVertical: 11 }}>
             <View style={{ flex: props.wide ? 1 : undefined, flexDirection: "row", alignItems: "center", gap: 8 }}>
               <Indicator status={props.hub.conn() === "live" ? "online" : props.hub.conn() === "unauthorized" || props.hub.conn() === "blocked" ? "error" : "waiting"} />
-              <Text style={{ flex: 1, fontSize: 15, color: colors.text, numberOfLines: 1 }}>{props.hub.cfg.url}</Text>
+              <Text style={{ flex: 1, fontSize: 14, color: colors.text, numberOfLines: 1 }}>{props.hub.cfg.url}</Text>
             </View>
             <View style={{ flexDirection: "row", gap: 8 }}>
               <Button label={demoLabel(props.hub.cfg)} variant="outline" onPress={() => void toggleDemo(props.hub.cfg)} testID="switch-demo" />
@@ -3552,10 +3680,13 @@ function Section(props: { title?: string; hint?: string; testID?: string; glass?
   return (
     <View testID={props.testID} style={{ gap: 7 }}>
       <If when={props.title}>
-        <Text style={{ paddingHorizontal: 32, fontSize: 13, color: colors.muted }}>{props.title}</Text>
+        <Text style={{ paddingHorizontal: 32, fontSize: 13, fontWeight: "500", color: colors.muted }}>{props.title}</Text>
       </If>
+      {/* iOS draws a grouped card with no edge, as the system's Settings; elsewhere a hairline, as the composer's. */}
       <View style={{ marginHorizontal: 16, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden",
-        ...(props.glass ? { backgroundColor: alpha(colors.surface, 0.75) } : { borderWidth: 1, borderColor: surfaceEdge(), backgroundColor: colors.surface }) }}>{props.children}</View>
+        ...(props.glass ? { backgroundColor: alpha(colors.surface, 0.75) }
+          : platform.os === "ios" ? { backgroundColor: colors.surface }
+          : { borderWidth: 0.5, borderColor: alpha(colors.text, 0.12), backgroundColor: colors.surface }) }}>{props.children}</View>
       <If when={props.hint}>
         <Text style={{ paddingHorizontal: 32, fontSize: 13, lineHeight: 18, color: colors.faint }}>{props.hint}</Text>
       </If>
@@ -4627,7 +4758,7 @@ function SetRow(props: {
       accessibilityState={props.onPress ? { disabled: !!props.disabled } : undefined}
       onPress={press()}
       class={props.onPress && !props.disabled ? "active:bg-raised" : undefined}
-      style={{ minHeight: 48, flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 16, paddingRight: 14, paddingVertical: 10 }}
+      style={{ minHeight: 46, flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 16, paddingRight: 14, paddingVertical: 9 }}
     >
       <If when={!props.first}>
         <Separator top inset={props.inset} />
@@ -4655,11 +4786,11 @@ function SetRow(props: {
         {props.below}
       </View>
       <If when={props.value}>
-        <Text style={{ flexShrink: 1, fontSize: 16, color: colors.muted, numberOfLines: 1 }}>{props.value}</Text>
+        <Text style={{ flexShrink: 1, fontSize: 15, color: colors.faint, numberOfLines: 1 }}>{props.value}</Text>
       </If>
       {props.trailing}
       <If when={props.chevron}>
-        <Icon name="chevron" size={14} tint={colors.faint} />
+        <Icon name="chevron" size={12} tint={colors.faint} />
       </If>
     </View>
   );
@@ -4691,7 +4822,7 @@ function Grouped(props: { testID?: string; settings?: Settings; children: JSX.El
     <View style={{ flex: 1, backgroundColor: platform.os === "ios" ? (isDark() ? "#1c1c1e" : "#f2f2f2") : colors.background }}>
       <If when={props.settings}><SaveNote settings={props.settings!} /></If>
       <Scroll testID={props.testID} style={{ flex: 1 }}>
-        <View style={{ width: "100%", maxWidth: 640, alignSelf: "center", gap: 28, paddingTop: 20, paddingBottom: Math.max(32, safeArea().bottom + 16) }}>{props.children}</View>
+        <View style={{ width: "100%", maxWidth: 640, alignSelf: "center", gap: 24, paddingTop: 16, paddingBottom: Math.max(32, safeArea().bottom + 16) }}>{props.children}</View>
       </Scroll>
     </View>
   );
@@ -4709,12 +4840,68 @@ function SaveNote(props: { settings: Settings }) {
 
 const routineValue = (r: { enabled: boolean; every: string }) => (r.enabled ? everyLabel(r.every) : L("Off", "已关闭"));
 
-/** 设置 on a phone: a list of sections; 通知, each member and each routine push pages of their own. */
+/** The pages the phone's settings index pushes: the wide page's tabs, plus 通用 (appearance and language). */
+type PhoneSection = SettingsTab | "general";
+const phoneSectionTitle = (s: PhoneSection) => s === "general" ? (platform.os === "ios" ? L("Appearance & language", "外观与语言") : L("Language", "语言")) : SETTINGS_TABS().find((t) => t[0] === s)?.[1] ?? s;
+const phoneSectionIcon = (s: PhoneSection): IconName => s === "general" ? "globe" : SETTINGS_TABS().find((t) => t[0] === s)?.[2] ?? "settings";
+
+/**
+ * 设置 on a phone: an index in the style of the system's Settings, one row per section. Each row pushes the section's
+ * page on the navigation stack (notifications and memory push their own pages directly).
+ */
 function PhoneSettings(props: { hub: Hub; push: Push; settings: Settings; onOpen: (r: Route) => void; onDisconnect: () => void }) {
+  const { view } = props.settings;
+  props.settings.load();
+  const notify = notifyModel(props.push, view, props.settings.save);
+  const eff = () => view()?.effective;
+  const row = (s: PhoneSection, first: boolean, value?: () => string | undefined) => (
+    <SetRow
+      first={first}
+      leading={<Icon name={phoneSectionIcon(s)} size={18} tint={colors.muted} />}
+      inset={46}
+      label={phoneSectionTitle(s)}
+      value={value?.()}
+      chevron
+      onPress={() => props.onOpen(s === "notify" ? { name: "notify" } : s === "rules" ? { name: "rules" } : { name: "settings", section: s })}
+      testID={s === "notify" ? "settings-notify" : s === "rules" ? "settings-rules" : `settings-section-${s}`}
+    />
+  );
+  const on = () => (eff()?.routines ?? []).filter((r) => r.enabled).length;
+  return (
+    <Grouped testID="phone-settings" settings={props.settings}>
+      <Section>
+        {row("notify", true, notify.short)}
+        {row("general", false, () => LANGS.find((l) => l.id === lang())?.label)}
+      </Section>
+      <Section title={L("Team", "团队")}>
+        {row("members", true, () => eff() ? String(eff()!.agents.length) : undefined)}
+        {row("routines", false, () => eff() ? L(`${on()} on`, `${on()} 个开启`) : undefined)}
+        {row("parallel", false, () => eff() ? String(eff()!.max_parallel ?? 2) : undefined)}
+      </Section>
+      <Section title={L("Tools", "工具")}>
+        {row("commands", true)}
+        {row("mcp", false)}
+        {row("claude", false)}
+        {row("models", false)}
+      </Section>
+      <Section title={L("System", "系统")}>
+        {row("storage", true, () => view() ? L(`${mediaDaysOf(view())} days`, `${mediaDaysOf(view())} 天`) : undefined)}
+        {row("version", false)}
+        {row("rules", false)}
+      </Section>
+      <Section>
+        {row("account", true, () => props.hub.cfg.url.replace(/^https?:\/\//, ""))}
+      </Section>
+    </Grouped>
+  );
+}
+
+/** One section of 设置 on a phone, pushed from the index. */
+function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Push; settings: Settings; onOpen: (r: Route) => void; onDisconnect: () => void }) {
   const { view, error, save } = props.settings;
   props.settings.load();
-  const notify = notifyModel(props.push, view, save);
   const eff = () => view()?.effective;
+  const is = (s: PhoneSection) => props.section === s;
   async function logout() {
     const r = await AlertDialog.show({
       title: L("Sign out?", "退出登录？"),
@@ -4726,116 +4913,133 @@ function PhoneSettings(props: { hub: Hub; push: Push; settings: Settings; onOpen
     });
     if (r.action === "logout") props.onDisconnect();
   }
+  const loading = () => <Text style={{ paddingHorizontal: 32, fontSize: 14, color: colors.faint }}>{error() ? L("Couldn’t load settings", "设置读取失败") : L("Loading…", "读取中…")}</Text>;
   return (
-    <Grouped testID="phone-settings" settings={props.settings}>
-      <Section title={L("Notifications", "通知")} hint={L("Decisions that need you are pushed to this device. You can pick an option right from the notification.", "需要你拍板的事推送到这台设备；通知上可以直接选择选项。")}>
-        <SetRow first label={L("Notifications", "通知")} value={notify.short()} chevron onPress={() => props.onOpen({ name: "notify" })} testID="settings-notify" />
-      </Section>
-      <Section title={L("Language", "语言")}>
-        <LangChoices />
-      </Section>
-      <If when={platform.os === "ios"}>
-        {/* iOS: the system's segmented control (Liquid Glass on iOS 26); the account menu has the same choice as checks. */}
-        <Section title={L("Appearance", "外观")}>
-          {SegmentedControl
-            ? <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
-                <SegmentedControl testID="settings-appearance"
-                  items={THEME_PREFS.map((t) => ({ title: themeTitle(t) }))}
-                  selectedIndex={THEME_PREFS.indexOf(themePref())}
-                  onChange={({ index }) => setTheme(THEME_PREFS[index] ?? "system")} />
-              </View>
-            // A runtime without the native control: the same choice as rows, like the language above.
-            : <Choices label={L("Appearance", "外观")}
-                choices={THEME_PREFS.map((t) => ({ id: t, label: themeTitle(t), testID: `settings-appearance-${t}` }))}
-                selected={themePref()}
-                onPick={(id) => setTheme(id as ThemePref)} />}
+    <Grouped testID={`phone-settings-${props.section}`} settings={props.settings}>
+      <If when={is("general")}>
+        <If when={platform.os === "ios"}>
+          {/* iOS: the system's segmented control (Liquid Glass on iOS 26); the account menu has the same choice as checks. */}
+          <Section title={L("Appearance", "外观")}>
+            {SegmentedControl
+              ? <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
+                  <SegmentedControl testID="settings-appearance"
+                    items={THEME_PREFS.map((t) => ({ title: themeTitle(t) }))}
+                    selectedIndex={THEME_PREFS.indexOf(themePref())}
+                    onChange={({ index }) => setTheme(THEME_PREFS[index] ?? "system")} />
+                </View>
+              // A runtime without the native control: the same choice as rows, like the language below.
+              : <Choices label={L("Appearance", "外观")}
+                  choices={THEME_PREFS.map((t) => ({ id: t, label: themeTitle(t), testID: `settings-appearance-${t}` }))}
+                  selected={themePref()}
+                  onPick={(id) => setTheme(id as ThemePref)} />}
+          </Section>
+        </If>
+        <Section title={L("Language", "语言")}>
+          <LangChoices />
         </Section>
       </If>
-      <Section title={L("Memory", "记忆")} hint={L("The rules the team works by, your preferences, member profiles and past decisions. Read-only.", "团队做事依据的规则、你的偏好、成员档案和决策先例。只读。")}>
-        <SetRow first label={L("Rules & memory", "规则与记忆")} chevron onPress={() => props.onOpen({ name: "rules" })} testID="settings-rules" />
-      </Section>
-      <If when={eff()} else={<Text style={{ paddingHorizontal: 32, fontSize: 14, color: colors.faint }}>{error() ? L("Couldn’t load settings", "设置读取失败") : L("Loading…", "读取中…")}</Text>}>
-        {(e) => (
-          <View style={{ gap: 28 }}>
-            <Section title={L("Members", "成员")} hint={L("Model: which to use first, and which to switch to on failure or when out of quota. Autonomy: how big a decision needs your input first.", "模型：先用哪个、失败或额度用尽时换哪个；自主程度：多大的事需要先问你。")}>
-              <Each of={e().agents} key={(a) => a.id}>
-                {(a, i) => (
+      <If when={is("members") || is("routines") || is("parallel")}>
+        <If when={eff()} else={loading()}>
+          {(e) => (
+            <View style={{ gap: 28 }}>
+              <If when={is("members")}>
+                <Section hint={L("Model: which to use first, and which to switch to on failure or when out of quota. Autonomy: how big a decision needs your input first.", "模型：先用哪个、失败或额度用尽时换哪个；自主程度：多大的事需要先问你。")}>
+                  <Each of={e().agents} key={(a) => a.id}>
+                    {(a, i) => (
+                      <SetRow
+                        first={i() === 0}
+                        inset={58}
+                        leading={<Avatar from={a().id} />}
+                        label={displayName(a().id)}
+                        detail={`${cliLabel(a().clis)} · ${autonomyLabel(a().autonomy)}`}
+                        chevron
+                        onPress={() => props.onOpen({ name: "member", id: a().id })}
+                        testID={`member-${a().id}`}
+                      />
+                    )}
+                  </Each>
+                </Section>
+              </If>
+              <If when={is("routines")}>
+                <Section hint={L("Things the team does on a schedule.", "团队定时自己做的事。")}>
+                  <Each of={e().routines} key={(r) => r.name}>
+                    {(r, i) => (
+                      <SetRow
+                        first={i() === 0}
+                        label={r().name}
+                        detail={r().agent}
+                        value={routineValue(r())}
+                        chevron
+                        onPress={() => props.onOpen({ name: "routine", routine: r().name })}
+                        testID={`routine-row-${r().name}`}
+                      />
+                    )}
+                  </Each>
+                </Section>
+              </If>
+              <If when={is("parallel")}>
+                <Section hint={L("Tasks each machine runs at once, 1 to 32.", "每台机器同时运行的任务数，1 到 32。")}>
                   <SetRow
-                    first={i() === 0}
-                    inset={58}
-                    leading={<Avatar from={a().id} />}
-                    label={displayName(a().id)}
-                    detail={`${cliLabel(a().clis)} · ${autonomyLabel(a().autonomy)}`}
-                    chevron
-                    onPress={() => props.onOpen({ name: "member", id: a().id })}
-                    testID={`member-${a().id}`}
+                    first
+                    label={L("At once", "同时运行")}
+                    trailing={<ParallelInput value={e().max_parallel ?? 2} onChange={(value) => save(patches.maxParallel(value))} />}
                   />
-                )}
-              </Each>
-            </Section>
-            <Section title={L("Routines", "例行任务")} hint={L("Things the team does on a schedule.", "团队定时自己做的事。")}>
-              <Each of={e().routines} key={(r) => r.name}>
-                {(r, i) => (
-                  <SetRow
-                    first={i() === 0}
-                    label={r().name}
-                    detail={r().agent}
-                    value={routineValue(r())}
-                    chevron
-                    onPress={() => props.onOpen({ name: "routine", routine: r().name })}
-                    testID={`routine-row-${r().name}`}
-                  />
-                )}
-              </Each>
-            </Section>
-            <Section title={L("Parallelism", "并行")} hint={L("Tasks each machine runs at once, 1 to 32.", "每台机器同时运行的任务数，1 到 32。")}>
-              <SetRow
-                first
-                label={L("At once", "同时运行")}
-                trailing={
-                  <ParallelInput value={e().max_parallel ?? 2} onChange={(value) => save(patches.maxParallel(value))} />
-                }
-              />
-            </Section>
-            <If when={(e().hosts ?? []).length > 0}>
-              <Section title={L("Machine priority", "机器优先级")} hint={PRIORITY_HINT()}>
-                <HostPriorityRows hosts={e().hosts ?? []} save={save} row={(host, i, input, primary) => <SetRow first={i === 0} label={host} badge={primary ? <PrimaryBadge host={host} /> : undefined} trailing={input} />} />
-              </Section>
-            </If>
-          </View>
-        )}
+                </Section>
+                <If when={(e().hosts ?? []).length > 0}>
+                  <Section title={L("Machine priority", "机器优先级")} hint={PRIORITY_HINT()}>
+                    <HostPriorityRows hosts={e().hosts ?? []} save={save} row={(host, i, input, primary) => <SetRow first={i === 0} label={host} badge={primary ? <PrimaryBadge host={host} /> : undefined} trailing={input} />} />
+                  </Section>
+                </If>
+              </If>
+            </View>
+          )}
+        </If>
       </If>
-      <Section title={L("Commands", "常用指令")} hint={L("Type / in the message box to use one. Built-in commands perform an action; ones you add send a message to the team.", "在输入框里输入 / 选用。内置指令执行操作，你添加的指令把一段话发给团队。")}>
-        <CommandRows settings={props.settings} />
-      </Section>
-      <Section title={L("MCP servers", "MCP 服务")} hint={MCP_HINT()}>
-        <McpRows settings={props.settings} />
-      </Section>
-      <Section title={L("Models", "模型")}><SetRow first label={L("Model services", "模型服务")} chevron onPress={() => props.onOpen({ name: "models" })} testID="settings-models" /></Section>
-      <Section title="Claude" hint={CLAUDE_HINT()}>
-        <ClaudeKeyRows settings={props.settings} />
-      </Section>
-      <Section title={L("Keys", "密钥")} hint={SECRETS_HINT()}>
-        <SecretRows settings={props.settings} />
-      </Section>
-      <Section title={L("IP allow-list", "IP 白名单")} hint={ALLOW_HINT()}>
-        <AllowIpRows hub={props.hub} />
-      </Section>
-      <Section title={L("Image retention", "图片保留")} hint={MEDIA_HINT()}>
-        <MediaDaysChoices settings={props.settings} />
-      </Section>
-      <Section title={L("Version", "版本")} hint={L("The code each machine runs. Updating makes every machine pull the latest code, and the primary also redeploys the server.", "每台机器运行的代码。更新会让所有机器拉取最新代码，主控机同时重新发布线上。")}>
-        <VersionRows hub={props.hub} onMachine={(host) => props.onOpen({ name: "host", host })} />
-      </Section>
-      <Section title={L("Account", "账号与连接")} hint={L("You stay signed in on this device and reconnect automatically next time.", "登录状态保存在这台设备上，下次打开自动连接。")}>
-        <SetRow
-          first
-          leading={<Indicator status={props.hub.conn() === "live" ? "online" : props.hub.conn() === "unauthorized" || props.hub.conn() === "blocked" ? "error" : "waiting"} />}
-          label={props.hub.cfg.url.replace(/^https?:\/\//, "")}
-        />
-        <SetRow label={demoLabel(props.hub.cfg)} onPress={() => void toggleDemo(props.hub.cfg)} testID="switch-demo" inset={0} />
-        <SetRow label={L("Sign out", "退出登录")} tone="danger" onPress={() => void logout()} testID="logout" inset={0} />
-      </Section>
+      <If when={is("commands")}>
+        <Section hint={L("Type / in the message box to use one. Built-in commands perform an action; ones you add send a message to the team.", "在输入框里输入 / 选用。内置指令执行操作，你添加的指令把一段话发给团队。")}>
+          <CommandRows settings={props.settings} />
+        </Section>
+      </If>
+      <If when={is("mcp")}>
+        <Section title={L("MCP servers", "MCP 服务")} hint={MCP_HINT()}>
+          <McpRows settings={props.settings} />
+        </Section>
+        <Section title={L("Keys", "密钥")} hint={SECRETS_HINT()}>
+          <SecretRows settings={props.settings} />
+        </Section>
+      </If>
+      <If when={is("claude")}>
+        <Section hint={CLAUDE_HINT()}>
+          <ClaudeKeyRows settings={props.settings} />
+        </Section>
+      </If>
+      <If when={is("models")}><ModelServices phone hub={props.hub} settings={props.settings} /></If>
+      <If when={is("storage")}>
+        <Section title={L("Image retention", "图片保留")} hint={MEDIA_HINT()}>
+          <MediaDaysChoices settings={props.settings} />
+        </Section>
+      </If>
+      <If when={is("version")}>
+        <Section hint={L("The code each machine runs. Updating makes every machine pull the latest code, and the primary also redeploys the server.", "每台机器运行的代码。更新会让所有机器拉取最新代码，主控机同时重新发布线上。")}>
+          <VersionRows hub={props.hub} onMachine={(host) => props.onOpen({ name: "host", host })} />
+        </Section>
+      </If>
+      <If when={is("account")}>
+        <Section hint={L("You stay signed in on this device and reconnect automatically next time.", "登录状态保存在这台设备上，下次打开自动连接。")}>
+          <SetRow
+            first
+            leading={<Indicator status={props.hub.conn() === "live" ? "online" : props.hub.conn() === "unauthorized" || props.hub.conn() === "blocked" ? "error" : "waiting"} />}
+            label={props.hub.cfg.url.replace(/^https?:\/\//, "")}
+          />
+          <SetRow label={demoLabel(props.hub.cfg)} onPress={() => void toggleDemo(props.hub.cfg)} testID="switch-demo" inset={0} />
+        </Section>
+        <Section title={L("IP allow-list", "IP 白名单")} hint={ALLOW_HINT()}>
+          <AllowIpRows hub={props.hub} />
+        </Section>
+        <Section>
+          <SetRow first label={L("Sign out", "退出登录")} tone="danger" onPress={() => void logout()} testID="logout" />
+        </Section>
+      </If>
     </Grouped>
   );
 }
@@ -4971,6 +5175,9 @@ function PhoneRoutine(props: { name: string; settings: Settings }) {
 function RulesList(props: { hub: Hub; onOpen: (path: string) => void }) {
   const groups = signal<RuleGroup[] | null>(null);
   const error = signal("");
+  /** Groups whose history is open; folded by default so the files in force are what the page shows. */
+  const unfolded = signal<Set<string>>(new Set());
+  const toggle = (key: string) => { const s = new Set(unfolded()); if (!s.delete(key)) s.add(key); unfolded.set(s); };
   void (async () => {
     const lists: Record<string, DataFile[]> = {};
     for (const pre of RULE_PREFIXES) {
@@ -4988,12 +5195,30 @@ function RulesList(props: { hub: Hub; onOpen: (path: string) => void }) {
           <Each of={gs()} key={(g) => g.key}>
             {(g) => (
               <Section title={g().title} hint={g().hint} testID={`rules-${g().key}`}>
-                <If when={g().items.length} else={<SetRow first label={L("Nothing yet", "暂无内容")} disabled />}>
+                <If when={g().items.length || g().older.length} else={<SetRow first label={L("Nothing yet", "暂无内容")} disabled />}>
                   <Each of={g().items} key={(it) => it.path}>
                     {(it, i) => (
                       <SetRow first={i() === 0} label={it().title} value={it().detail} chevron onPress={() => props.onOpen(it().path)} testID={`rule-${it().path}`} />
                     )}
                   </Each>
+                  <If when={g().older.length}>
+                    <SetRow
+                      first={!g().items.length}
+                      label={unfolded().has(g().key)
+                        ? L("Hide history", "收起历史")
+                        : g().key === "memory" ? L(`Archived (${g().older.length})`, `历史归档（${g().older.length}）`) : L(`${g().older.length} older`, `更早的 ${g().older.length} 项`)}
+                      tone="accent"
+                      onPress={() => toggle(g().key)}
+                      testID={`rules-more-${g().key}`}
+                    />
+                    <If when={unfolded().has(g().key)}>
+                      <Each of={g().older} key={(it) => it.path}>
+                        {(it) => (
+                          <SetRow label={it().title} value={it().detail} chevron onPress={() => props.onOpen(it().path)} testID={`rule-${it().path}`} />
+                        )}
+                      </Each>
+                    </If>
+                  </If>
                 </If>
               </Section>
             )}
@@ -5162,14 +5387,27 @@ type Route =
   | { name: "team" }
   | { name: "task"; id: string }
   | { name: "host"; host: string }
-  | { name: "models" }
   | { name: "notify" }
+  | { name: "settings"; section: PhoneSection }
   | { name: "member"; id: string }
   | { name: "routine"; routine: string }
   | { name: "rules" }
   | { name: "tasks" }
   | { name: "doc"; path: string };
 const CHANNEL: Route = { name: "channel" };
+
+/**
+ * The phone sidebar's sheet: Liquid Glass, as the macOS sidebar. iOS 26 takes the bare material (`menuGlass`); Android 12+
+ * and earlier iOS a tinted blur; where nothing is drawn behind (Android before 12) it stays the opaque sidebar color.
+ * Only the edge away from the screen's side is rounded.
+ */
+const drawerGlass = (): ViewStyle => ({
+  ...(platform.os === "ios" ? menuGlass(colors.sidebar, corner.sheet) : glass(colors.sidebar, corner.sheet)),
+  borderTopLeftRadius: 0,
+  borderBottomLeftRadius: 0,
+  borderWidth: 0,
+  boxShadow: iosGlass ? "none" : "0 0 32px rgba(0,0,0,0.12)",
+});
 
 function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => void; onDisconnect: () => void; onTray?: (chat: TrayChat | null) => void }) {
   const hub = props.hub;
@@ -5230,7 +5468,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   effect(() => { const r = top(); readerAt.set(r.name === "task" ? `task:${r.id}` : r.name === "channel" ? `channel:${scope() ?? ""}` : r.name); });
   const scoped = () => { const slug = scope(); return slug ? channels.list().find((c) => c.slug === slug) : undefined; };
   // Analytics: the page's kind only; a channel's slug, a task id or a doc path never leaves the device.
-  effect(() => { const r = top(); chatScreen.set(r.name === "channel" ? (scope() ? "/channel" : "/chat") : r.name === "team" ? "/settings" : `/${r.name}`); });
+  effect(() => { const r = top(); chatScreen.set(r.name === "channel" ? (scope() ? "/channel" : "/chat") : r.name === "team" ? "/settings" : r.name === "settings" ? `/settings/${r.section}` : `/${r.name}`); });
   cleanup(() => chatScreen.set(null));
   const openScope = (slug: string | null) => { drawer.set(false); nav.popToRoot(); scope.set(slug); };
   // a channel's history beyond what this device holds; what is said there arrives live like the main chat's
@@ -5335,7 +5573,21 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     if (!d || d.ts <= enteredAt || touch || !untracked(readerSide)) return;
     untracked(() => reading.set({ src: d.src, name: d.name, at: `channel:${scope() ?? ""}` }));
   });
+  const briefCount = computed(() => briefUnread(briefItems(hub.events()), reads.state()).length);
+  const toggleBrief = () => { const open = !untracked(briefOpen); if (open) reading.set(null); briefOpen.set(open); };
+  effect(() => { if (reading()) untracked(() => briefOpen.set(false)); });
+  const BriefButton = () => (
+    <View style={{ position: "relative" }}>
+      <IconButton icon="briefing" label={briefCount() ? L(`Briefing, ${briefCount()} unread`, `重点，未读 ${briefCount()} 条`) : L("Briefing", "重点")} selected={briefOpen()} onPress={toggleBrief} testID="briefing-open" />
+      <If when={briefCount()}>
+        <View testID="briefing-count" style={{ position: "absolute", top: 1, right: 0, minWidth: 16, height: 16, paddingHorizontal: 4, borderRadius: 8, backgroundColor: colors.info, alignItems: "center", justifyContent: "center", pointerEvents: "none" }}>
+          <Text style={{ fontSize: 10, fontWeight: "600", color: "#fff", fontVariant: ["tabular-nums"] }}>{briefCount() > 99 ? "99+" : String(briefCount())}</Text>
+        </View>
+      </If>
+    </View>
+  );
   const readerPane = () => {
+    if (briefOpen()) return <BriefingPane hub={hub} reads={reads} onClose={() => briefOpen.set(false)} />;
     const d = shownDoc();
     if (!d) return null;
     return <DocPane doc={d} wide={!touch} expanded={readerWide()} onExpand={() => { if (!reduceMotion()) LayoutAnimation.configureNext(LayoutAnimation.create(180, "easeInEaseOut")); readerWide.set(!readerWide()); }} onClose={() => reading.set(null)} />;
@@ -5538,12 +5790,36 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   // A message reads as sent at once but leaves a few seconds later, so 撤回 (or Mod+Z) can still take it back.
   const UNDO_MS = 5000;
   const holds = new Map<string, ReturnType<typeof setTimeout>>();
+  /** The message the floating send status follows, sent while the reader was up in the history. */
+  const statusId = signal<string | null>(null);
+  let statusTimer: ReturnType<typeof setTimeout>;
+  cleanup(() => clearTimeout(statusTimer));
+  const sendStatus = computed((): SendState | null => {
+    const id = statusId();
+    if (!id) return null;
+    const o = outbox().find((x) => x.id === id);
+    return !o ? "sent" : o.state === "failed" ? "failed" : "sending";
+  });
+  effect(() => {
+    const st = sendStatus();
+    if (st === "sent" || st === "failed") {
+      const id = untracked(statusId);
+      clearTimeout(statusTimer);
+      statusTimer = setTimeout(() => { if (untracked(statusId) === id) statusId.set(null); }, SEND_STATUS_MS);
+    }
+  });
+  // Back at the end, the message itself is in sight.
+  effect(() => { if (atEnd()) untracked(() => statusId.set(null)); });
   function send(text: string, ref: string | null, id = `local:${crypto.randomUUID()}`, files: Attachment[] = [], silent = false) {
     const ts = new Date().toISOString();
     const channel = untracked(scope) ?? undefined;
     outbox.update((o) => [...o.filter((x) => x.id !== id), { id, ts, text, ref, files, state: "held", channel }]);
-    // answering a card is a quiet act: the reader stays where the card is
-    if (!silent) jumpToEnd();
+    // answering a card is a quiet act: the reader stays where the card is. Reading further up, the
+    // reader stays too, and a status above the composer follows the message from sending to sent.
+    if (!silent) {
+      if (untracked(atEnd)) jumpToEnd();
+      else { clearTimeout(statusTimer); statusId.set(id); }
+    }
     holds.set(id, setTimeout(() => { holds.delete(id); void deliver(id); }, UNDO_MS));
   }
   function deliverHeld() {
@@ -5572,6 +5848,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   function undo(id?: string) {
     const o = id ? outbox().find((x) => x.id === id) : [...outbox()].reverse().find((x) => x.state === "held");
     if (!o || !holds.has(o.id)) return false;
+    if (untracked(statusId) === o.id) statusId.set(null);
     clearTimeout(holds.get(o.id));
     holds.delete(o.id);
     outbox.update((list) => list.filter((x) => x.id !== o.id));
@@ -6165,6 +6442,12 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
               </View>
             </If>
 
+            <If when={sendStatus()}>
+              <View style={{ position: "absolute", left: 0, right: 0, bottom: composerHeight() + (!atEnd() && shown().length > 0 ? 50 : 4), paddingVertical: 4, alignItems: "center", pointerEvents: "none" }}>
+                <SendStatusPill state={sendStatus()!} />
+              </View>
+            </If>
+
           {/* The composer floats over the timeline, which scrolls on under its glass. */}
           <View
             onLayout={({ bounds }) => composerHeight.set(bounds.size.height)}
@@ -6414,8 +6697,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       case "task": return L(`Task ${r.id}`, `任务 ${r.id}`);
       case "tasks": return L("All tasks", "全部任务");
       case "host": return L(`Machine ${r.host}`, `机器 ${r.host}`);
-      case "models": return L("Model services", "模型服务");
       case "notify": return L("Notifications", "通知");
+      case "settings": return phoneSectionTitle(r.section);
       case "member": return displayName(r.id);
       case "routine": return r.routine;
       case "rules": return L("Memory", "记忆");
@@ -6488,6 +6771,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
           {(f) => <FoldedTitle folded={f()} />}
         </If>
       </View>
+      <If when={p.route === CHANNEL && !scope()}><BriefButton /></If>
       <If when={p.route === CHANNEL && !shownDoc() && latestDoc()}>
         <IconButton icon="document" label={L("Open latest report", "打开最新报告")} onPress={() => { const d = latestDoc(); reading.set(d && { src: d.src, name: d.name, at: readerAt() }); }} testID="doc-reopen" />
       </If>
@@ -6511,7 +6795,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
             <TeamSettings hub={hub} push={push} settings={settings} wide={wide()} onRules={() => openRules(true)} onConnection={props.onConnection} onDisconnect={props.onDisconnect} onMachine={(host) => nav.push({ name: "host", host })} />
           </If>
         );
-      case "models": return <Grouped testID="phone-model-services"><ModelServices phone hub={hub} settings={settings} /></Grouped>;
+      case "settings": return <PhoneSettingsSection section={r.section} hub={hub} push={push} settings={settings} onOpen={(x) => nav.push(x)} onDisconnect={props.onDisconnect} />;
       case "notify": return <PhoneNotify push={push} settings={settings} />;
       case "member": return <PhoneMember id={r.id} settings={settings} />;
       case "routine": return <PhoneRoutine name={r.routine} settings={settings} />;
@@ -6558,7 +6842,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
               // phones: a folded page's compact title replaces the system title until its head is back in sight
               systemHeader && folded(route) ? <FoldedTitle folded={folded(route)!} stacked /> : undefined
             }
-            headerRight={systemHeader && route === CHANNEL ? <IconButton icon="sliders" label={L("Settings", "设置")} onPress={openTeam} testID="settings-top" /> : undefined}
+            headerRight={systemHeader && route === CHANNEL ? <View style={{ flexDirection: "row", alignItems: "center" }}><If when={!scope()}><BriefButton /></If><IconButton icon="sliders" label={L("Settings", "设置")} onPress={openTeam} testID="settings-top" /></View> : undefined}
             style={{ backgroundColor: colors.background }}
           >
             {content(route)}
@@ -6571,9 +6855,9 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       </View>
 
       <If when={!touch}>
-        <ReaderSheet open={!!shownDoc()} availableWidth={chatRoom()} insetLeft={windowSize().width - chatRoom()}
+        <ReaderSheet open={!!shownDoc() || briefOpen()} availableWidth={chatRoom()} insetLeft={windowSize().width - chatRoom()}
           width={readerWidth()} expanded={readerWide()} onResize={(width) => resizedReaderWidth.set(width)}
-          onClose={() => reading.set(null)}>
+          onClose={() => { reading.set(null); briefOpen.set(false); }}>
           {readerPane()}
         </ReaderSheet>
       </If>
@@ -6585,7 +6869,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
           open={drawer() && !wide()}
           onOpenChange={({ open }) => { if (!open) drawer.set(false); }}
           backdropClass="bg-scrim"
-          popupStyle={{ width: drawerWidth(), paddingTop: safeArea().top, backgroundColor: colors.sidebar }}
+          popupStyle={{ width: drawerWidth(), paddingTop: safeArea().top, ...drawerGlass() }}
         >
           <View testID="drawer" pan={{ x: sheetPanX }} onPanEnd={(e) => { sheetPanX.set(0); if (!e.cancelled && e.translation.x < -45) drawer.set(false); }} style={{ flex: 1 }}>
             {sidebar(true)}
@@ -6593,8 +6877,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         </Sheet>
         <Sheet
           side="bottom"
-          open={!!shownDoc()}
-          onOpenChange={({ open }) => { if (!open) reading.set(null); }}
+          open={!!shownDoc() || briefOpen()}
+          onOpenChange={({ open }) => { if (!open) { reading.set(null); briefOpen.set(false); } }}
           closeOnSwipe
           backdropClass="bg-scrim"
           popupStyle={{

@@ -69,6 +69,11 @@
       "usesNonExemptEncryption": false,
       "release": "auto"
     },
+    "macos": {
+      "appId": "6835723652",
+      "usesNonExemptEncryption": false,
+      "release": "auto"
+    },
     "linux": {
       "license": "MIT",
       "developer": "Jason Lee",
@@ -89,6 +94,11 @@
     "identityName": "huacnlee.NoopAgent",
     "publisher": "CN=43482E1E-9E96-4A95-82A1-D43F087CD981",
     "publisherDisplayName": "huacnlee"
+  },
+  "macos": {
+    "infoPlist": {
+      "LSApplicationCategoryType": "public.app-category.developer-tools"
+    }
   },
   "dependencies": {
     "nsh-extra": {

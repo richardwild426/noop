@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { P, list, readDoc, writeDoc } from "../src/core";
-import { sweepPlatform, alreadyAsked, standingAnswer, cardFor, checkUnrunnable, classify, groupByCause, supervise, type Ctx, type Task } from "../src/supervisor";
+import { sweepPlatform, alreadyAsked, standingAnswer, mergeOpenCards, cardFor, checkUnrunnable, classify, groupByCause, supervise, type Ctx, type Task } from "../src/supervisor";
 import { closeDecision, ignoreDecision } from "../src/decisions";
 
 const H = 3_600_000;
@@ -159,6 +159,35 @@ test("standing answer: a platform card the judge sent back or the owner answered
   expect(standingAnswer("platform:os:macos", [sent])?.id).toBe("D-1");
   expect(standingAnswer("platform:os:macos", [other, { id: "D-4", supervisor_cause: "platform:os:macos", tasks: "T-1" }])).toBeUndefined();
   expect(standingAnswer("slow:lb", [{ ...sent, supervisor_cause: "slow:lb" }])).toBeUndefined(); // only platform/host causes
+});
+
+test("mergeOpenCards: a cause's open stall cards fold into the newest, keeping every task", () => {
+  const a = { id: "D-0100", supervisor_cause: "slow:mbp", tasks: "T-1,T-2", created: "2026-11-10T00:00:00Z" };
+  const b = { id: "D-0200", supervisor_cause: "slow:mbp", tasks: "T-3", created: "2026-11-20T00:00:00Z" };
+  const plat = { id: "D-0201", supervisor_cause: "platform:os:macos", tasks: "T-4", created: "2026-11-21T00:00:00Z" };
+  const menu = { id: "D-0202", kind: "menu", question: "x", created: "2026-11-22T00:00:00Z" };
+  const answered = { id: "D-0199", supervisor_cause: "slow:mbp", tasks: "T-9", created: "2026-11-09T00:00:00Z", answer: "A" };
+  expect(mergeOpenCards([a, b, plat, menu, answered])).toEqual([{ keep: b, drop: [a], tasks: ["T-1", "T-2", "T-3"] }]);
+  expect(mergeOpenCards([plat, menu])).toEqual([]);
+});
+
+test("supervise(): folds open stall cards of one cause into the newest and parks a new stall on the open card", () => {
+  const seen = new Date().toISOString();
+  writeFileSync(P("fleet", "hosts", "lb.json"), JSON.stringify({ ...lin, seen }));
+  writeDoc(P("decisions", "open", "D-0801.md"), { id: "D-0801", task: "T-0801", tasks: "T-0801", agent: "lead", host: "lb", created: "2026-11-01T00:00:00Z", supervisor_cause: "slow:lb", question: "q", options: "A | B" }, "ctx");
+  writeDoc(P("decisions", "open", "D-0802.md"), { id: "D-0802", task: "T-0802", tasks: "T-0802", agent: "lead", host: "lb", created: "2026-11-20T00:00:00Z", supervisor_cause: "slow:lb", question: "q", options: "A | B" }, "ctx");
+  writeDoc(P("tasks", "blocked", "T-0801.md"), { id: "T-0801", title: "t", agent: "lead", claimed_by: "lb", status: "needs_decision", decision: "D-0801", created: "2026-11-01T00:00:00Z" }, "b");
+  writeDoc(P("tasks", "blocked", "T-0802.md"), { id: "T-0802", title: "t", agent: "lead", claimed_by: "lb", status: "needs_decision", decision: "D-0802", created: "2026-11-20T00:00:00Z" }, "b");
+  const t0 = new Date(Date.now() - 10 * H).toISOString();
+  writeDoc(P("tasks", "waiting", "T-0803.md"), { id: "T-0803", title: "new stall", agent: "lead", claimed_by: "lb", created: t0, waiting_on: "slow thing", wait_check: "true" }, "b");
+  supervise({ fleet: {}, supervisor: { max_age_hours: 3 } }, "lb");
+  const gone = readDoc(P("decisions", "closed", "D-0801.md")).meta;
+  expect(gone.superseded_by).toBe("D-0802");
+  expect(gone.answered_by).toBe("system");
+  expect(readDoc(P("tasks", "blocked", "T-0801.md")).meta.decision).toBe("D-0802"); // moved with its card, never resumed
+  expect(readDoc(P("tasks", "blocked", "T-0803.md")).meta.decision).toBe("D-0802"); // new stall attached, no second card
+  expect(readDoc(P("decisions", "open", "D-0802.md")).meta.tasks!.split(",").sort()).toEqual(["T-0801", "T-0802", "T-0803"]);
+  expect(list(P("decisions", "open")).filter((p) => readDoc(p).meta.supervisor_cause === "slow:lb")).toHaveLength(1);
 });
 
 test("supervise(): a settled platform cause resumes new tasks with the standing answer instead of a new card, once", () => {

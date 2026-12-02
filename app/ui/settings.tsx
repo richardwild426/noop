@@ -4,20 +4,21 @@ import { Text, View } from "nsh";
 import { Radio, RadioGroup } from "nsh/base";
 import { Icon } from "./icons";
 import { alpha, colors } from "./theme";
-import { corner, duration, fill } from "./tokens";
+import { corner, duration, fill, font, touch } from "./tokens";
 
 /** The settings card's edge and dividers: lighter than `colors.line`, which read too heavy on a large card. */
-export const cardEdge = () => alpha(colors.text, 0.07);
+export const cardEdge = () => alpha(colors.text, 0.08);
 
 /** A titled group of settings items on one card. */
 export function SettingsGroup(props: { title: string; hint?: string; children: JSX.Element }) {
   return (
-    <View style={{ gap: 8 }}>
-      <View style={{ gap: 3, paddingHorizontal: 2 }}>
-        <Text style={{ fontSize: 15, fontWeight: "600", color: colors.text }}>{props.title}</Text>
-        {props.hint ? <Text style={{ fontSize: 13.5, lineHeight: 20, color: colors.muted }}>{props.hint}</Text> : null}
+    <View style={{ gap: 10 }}>
+      <View style={{ gap: 4, paddingHorizontal: 4 }}>
+        <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>{props.title}</Text>
+        {props.hint ? <Text style={{ fontSize: 12.5, lineHeight: 18, color: colors.muted }}>{props.hint}</Text> : null}
       </View>
-      <View style={{ borderRadius: corner.field + 2, borderCurve: "continuous", borderWidth: 1, borderColor: cardEdge(), overflow: "hidden" }}>{props.children}</View>
+      {/* One quiet surface, as the composer's: a hairline edge and the softest shadow, no heavy border. */}
+      <View style={{ borderRadius: corner.field + 2, borderCurve: "continuous", borderWidth: 0.5, borderColor: alpha(colors.text, 0.12), backgroundColor: colors.surface, boxShadow: "0 1px 3px rgba(0,0,0,0.04)", overflow: "hidden" }}>{props.children}</View>
     </View>
   );
 }
@@ -32,9 +33,9 @@ export function SettingsItem(props: { first?: boolean; testID?: string; style?: 
       hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
       style={{
         gap: 12,
-        paddingHorizontal: 16,
-        paddingVertical: 14,
-        borderTopWidth: props.first ? 0 : 1,
+        paddingHorizontal: 14,
+        paddingVertical: 11,
+        borderTopWidth: props.first ? 0 : 0.5,
         borderTopColor: cardEdge(),
         transitionProperty: "background-color",
         transitionDuration: duration.quick,
@@ -66,20 +67,20 @@ export function SettingsChoices(props: { label: string; choices: SettingsChoice[
             hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
             activeStyle={{ backgroundColor: alpha(colors.text, fill.ghostPress / 2) }}
             style={{
-              minHeight: 48, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, paddingVertical: 10,
-              borderTopWidth: i() === 0 ? 0 : 1, borderTopColor: cardEdge(),
+              minHeight: touch ? 44 : 38, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 14, paddingVertical: 8,
+              borderTopWidth: i() === 0 ? 0 : 0.5, borderTopColor: cardEdge(),
               transitionProperty: "background-color", transitionDuration: duration.quick,
             }}
           >
             <View style={{ flex: 1, gap: 2 }}>
-              <Text style={{ fontSize: 15, color: colors.text }}>{c().label}</Text>
+              <Text style={{ fontSize: font.sm, color: colors.text }}>{c().label}</Text>
               <If when={c().detail}>
-                <Text style={{ fontSize: 13, color: colors.muted }}>{c().detail}</Text>
+                <Text style={{ fontSize: font.xs, color: colors.muted }}>{c().detail}</Text>
               </If>
             </View>
             <View style={{ width: 20, alignItems: "center" }}>
               <If when={c().id === props.selected}>
-                <View testID={`choice-check-${c().testID}`}><Icon name="check" size={16} tint={colors.info} /></View>
+                <View testID={`choice-check-${c().testID}`}><Icon name="check" size={14} tint={colors.info} /></View>
               </If>
             </View>
           </Radio>

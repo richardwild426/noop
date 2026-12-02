@@ -134,7 +134,7 @@ describe("model services", () => {
   test("phone opens model services and offers compatible bindings for member tasks", async () => {
     const app = await open("./App.tsx", { width: 390, height: 844, platform: "ios", network: {}, storage: { "hub.url": "http://demo", "hub.token": "demo" } });
     await app.press("id:settings-top");
-    await app.press("id:settings-models");
+    await app.press("id:settings-section-models");
     await app.waitFor("id:model-service-team");
     await app.press("id:binding-member:dev");
     await app.waitFor("id:binding-use-team");

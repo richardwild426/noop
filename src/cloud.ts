@@ -11,6 +11,7 @@ import { ipAllowed, normalizeAllowList, parseAllowList } from "../cloud/src/ipal
 import { type Cfg, CODE, L, P, _commitPush, _pull, hostName, journal, locked, HOME_DIR } from "./core";
 import { runCloudModelProbe } from "./model-service-host";
 import { updateChannel } from "./channels";
+import { briefFeedback } from "./briefing";
 import { modelSyncOnline, writeHubToml } from "./sync";
 import { build as telemetryBuild, telemetryEnabled } from "./telemetry";
 import { ensureWebClient } from "./webclient";
@@ -135,6 +136,8 @@ export function startCloudBridge(cfg: Cfg) {
       if (error) await call(cfg, "/api/host/allow-ips", { method: "POST", body: JSON.stringify({ value: it.value, error }) });
     } else if (it.type === "auth") {
       await setHostAuth(it.host, it.cli, it.mode);
+    } else if (it.type === "brief" && typeof it.agent === "string") {
+      await locked(async () => { briefFeedback(it.agent, it.useful === true); await _commitPush(`briefing feedback ${it.agent}`); });
     } else if (it.type === "update") {
       await updateFleet();
     } else if (it.type === "settings") {

@@ -7,7 +7,7 @@ import { codexMessages } from "./codex-output";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { arch, homedir, platform, release } from "node:os";
 import { join } from "node:path";
-import { type Cfg, CODE, L, DATA, hostName, HOME_DIR } from "./core";
+import { type Cfg, CODE, L, DATA, hostName, HOME_DIR, promptStdin } from "./core";
 
 const STATE = join(HOME_DIR, "medic.json");
 const LOGDIR = join(HOME_DIR, "medic");
@@ -68,7 +68,9 @@ export async function medic(problem: string, cfg: Cfg, opts: { auto?: boolean; k
     ? ["claude", "-p", "--output-format", "text", "--permission-mode", "bypassPermissions", "--disallowedTools", "Bash(git push --force:*)", "Bash(git push -f:*)", "Bash(rm -rf /:*)", "Bash(rm -rf ~:*)"]
     : ["codex", "exec", "--json", "--skip-git-repo-check", "--approve-for-me", "-c", "sandbox_workspace_write.network_access=true", "-"];
   console.error(`🩺 medic (${cli}) is looking at: ${problem.split("\n")[0].slice(0, 120)}`);
-  const p = Bun.spawn(cmd, { cwd: CODE, stdin: new Blob([prompt]), stdout: "pipe", stderr: "pipe", env: { ...process.env, HUB_NO_MEDIC: "1" } });
+  const input = promptStdin(prompt);
+  const p = Bun.spawn(cmd, { cwd: CODE, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, HUB_NO_MEDIC: "1" } });
+  input.done();
   const timer = setTimeout(() => p.kill(), (cfg.medic?.timeout_minutes ?? 30) * 60_000);
   const [raw, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   const out = cli === "codex" ? codexMessages(raw) : raw;

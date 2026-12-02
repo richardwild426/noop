@@ -1017,6 +1017,13 @@ export class Hub extends DurableObject<Env> {
       this.toInbox({ type: "channel", slug, ...(typeof goal === "string" ? { goal: goal.slice(0, 500) } : {}), ...(typeof archived === "boolean" ? { archived } : {}) });
       return json({ ok: true });
     }
+    if (p === "/api/briefing/feedback" && m === "POST") { // owner: "useful" / "not important" on an agent's flag
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const { agent, useful } = (await req.json().catch(() => ({}))) as { agent?: unknown; useful?: unknown };
+      if (typeof agent !== "string" || !/^[\w-]{1,40}$/.test(agent) || typeof useful !== "boolean") return json({ error: "agent and useful required" }, 400);
+      this.toInbox({ type: "brief", agent, useful });
+      return json({ ok: true });
+    }
     if (p === "/api/fleet/update" && m === "POST") { // owner: every machine updates to the latest code; the primary acts on it
       if (who === "machine") return json({ error: "forbidden" }, 403);
       this.toInbox({ type: "update" });

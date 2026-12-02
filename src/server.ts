@@ -25,6 +25,7 @@ import { readable, validPath } from "../cloud/src/files";
 import { channelDigest, channelsView, parseTaskBody, taskHistory, taskInfo } from "../cloud/src/tools";
 import { channels, updateChannel } from "./channels";
 import { localStore } from "./brain";
+import { type Brief, briefFeedback } from "./briefing";
 import { ensureWebClient } from "./webclient";
 import { localSecretList, localSecretPut } from "./secrets";
 import { localModelServiceApi, restoreLocalModelManifest } from "./model-service-store";
@@ -37,6 +38,8 @@ export type Event = {
   thread?: boolean;
   /** Said in a channel (its slug): shown in that channel only, never in the main chat. */
   channel?: string;
+  /** In the owner's Briefing (src/briefing.ts): why this conclusion is worth reading. */
+  brief?: Brief;
 };
 
 export const MEDIA = join(DATA, "..", "media");
@@ -472,14 +475,28 @@ export async function handleOwnerMessage(
   const answer = (m ? m[2] : text).trim();
   // a proposals card takes item numbers, all or none; words ("just the docs one", "1 no 2 yes") go to the brain, which sees the items
   const words = !!ownerTask && !!id?.startsWith("P-") && !/^(all|none)\b|^[\d\s,，]+$/i.test(answer);
-  if (id && !words) {
+  if (id && !words && !wordsToAnsweredCard(id, answer)) {
     enqueue({ id, answer, source: "chat" });
     if (id.startsWith("D-")) lastAnswer = { id, at: Date.now() };
+  } else if (ownerTask && id?.startsWith("D-") && !words) {
+    // words to a card that is already answered (a reply on an old card, or "D-0001 <sentence>"): not an answer, a new
+    // message about that card's work. As an answer it was dropped ("already answered"), and the owner's request with it.
+    await ownerTask(answer, { reply: id, sentAt: att.sentAt, ...(att.channel ? { channel: att.channel } : {}) });
   } else if (ownerTask) {
     // everything else goes to the chat brain: it answers, looks things up, and creates or adjusts work through the tools
     const answered = !words && !noAmend && !replyTask && lastAnswer && Date.now() - lastAnswer.at < AMEND_MS ? lastAnswer.id : undefined;
     await ownerTask(words ? `${id} ${answer}` : text, { reply: replyTask, answered, sentAt: att.sentAt, thread: !!(att.thread && replyTask), ...(att.channel ? { channel: att.channel } : {}) });
   }
+}
+
+/** The card was answered already and `text` is more than that answer again (a bare letter, the same words, 忽略):
+ *  the owner is saying something new, which must reach the brain instead of being ignored as a duplicate answer. */
+export function wordsToAnsweredCard(id: string, text: string): boolean {
+  if (!id.startsWith("D-") || existsSync(P("decisions", "open", `${id}.md`))) return false;
+  const closed = P("decisions", "closed", `${id}.md`);
+  if (!existsSync(closed)) return false; // unknown here (not synced yet): the tick decides
+  const t = text.trim(), was = String(readDoc(closed).meta.answer ?? "").trim();
+  return !!t && !/^[A-Za-z]$/.test(t) && t !== "忽略" && t.toLowerCase() !== was.toLowerCase();
 }
 
 export const setOwnerTask = (fn: OwnerTask) => { ownerTask = fn; };
@@ -593,6 +610,12 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         const { slug, ...patch } = (await req.json().catch(() => ({}))) as { slug?: string; name?: unknown; goal?: unknown; archived?: unknown };
         const r = await locked(async () => { const r = updateChannel(String(slug ?? ""), patch); if (typeof r !== "string") await _commitPush(`channel ${slug}`); return r; });
         return typeof r === "string" ? json({ error: r }, 404) : json({ ok: true, channel: r });
+      }
+      if (url.pathname === "/api/briefing/feedback" && req.method === "POST") {
+        const { agent, useful } = (await req.json().catch(() => ({}))) as { agent?: unknown; useful?: unknown };
+        if (typeof agent !== "string" || typeof useful !== "boolean") return json({ error: "agent and useful required" }, 400);
+        await locked(async () => { briefFeedback(agent, useful); await _commitPush(`briefing feedback ${agent}`); });
+        return json({ ok: true });
       }
       if (url.pathname === "/api/fleet/update" && req.method === "POST") return json({ ok: true, result: await updateFleet() });
       if (url.pathname === "/api/fleet/auth" && req.method === "POST") {

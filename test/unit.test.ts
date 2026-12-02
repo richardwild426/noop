@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { checkpointFallback, checkpointRecoveryBody, due, recordRunLimit, validEvery, waitProgressIsNew } from "../src/cli";
 import { matches, signature, type Cfg } from "../src/core";
 import { dirtyPaths } from "../src/setup";
@@ -429,6 +429,30 @@ test("a reply to an agent's message goes to the brain with that task, never as a
   expect(calls.at(-1)).toEqual(["等等，选 B", { reply: undefined, answered: "D-0001" }]);
   expect(pendingInbound()).toEqual([{ id: "D-0001", answer: "A", source: "chat" }]);
   ackInbound(1);
+});
+
+test("words to an answered card reach the brain; the same answer again stays a duplicate (T-12417)", async () => {
+  const { handleOwnerMessage, setOwnerTask, pendingInbound, ackInbound, wordsToAnsweredCard } = await import("../src/server");
+  const { P } = await import("../src/core");
+  const card = P("decisions", "closed", "D-0765.md");
+  mkdirSync(dirname(card), { recursive: true });
+  writeFileSync(card, "---\nid: D-0765\ntask: T-0405\nquestion: NSH #3822 怎么处理？\nanswer: B\n---\n");
+  const calls: [string, string | undefined][] = [];
+  setOwnerTask(async (text, o) => { calls.push([text, o.reply]); });
+  const before = pendingInbound().length;
+  // 2026-12-01 18:28: a request sent as a reply on an answered card was ignored as a duplicate answer, no task, no reply
+  await handleOwnerMessage("我仍为不能接受，快捷键应该始终保持英文，他是一个标识，不需要翻译。", "D-0765");
+  await handleOwnerMessage("D-0765 还有标题也要改");
+  expect(calls).toEqual([["我仍为不能接受，快捷键应该始终保持英文，他是一个标识，不需要翻译。", "D-0765"], ["还有标题也要改", "D-0765"]]);
+  // a second tap on the card (the same letter, any letter, 忽略) is still just an answer, handled as before
+  await handleOwnerMessage("B", "D-0765");
+  await handleOwnerMessage("D-0765 b");
+  expect(calls.length).toBe(2);
+  expect(pendingInbound().length).toBe(before + 2);
+  ackInbound(pendingInbound().length);
+  expect(wordsToAnsweredCard("D-0765", "忽略")).toBe(false);
+  expect(wordsToAnsweredCard("D-0766", "还没同步的卡")).toBe(false); // unknown card: the tick decides
+  rmSync(card);
 });
 
 test("an answer in words to a proposals card goes to the brain; numbers, all and none go straight to the card", async () => {
@@ -889,7 +913,7 @@ test("agent memory over budget moves its oldest entries verbatim to a dated arch
   writeFileSync(f, `# archive-test memory\n\n## standing rule\nkeep me\n- curated rule without a remember() tag (T-1)\n\n${entries.join("\n")}\n`);
   remember("archive-test", ["newest lesson"], "T-9");
   const kept = readFileSync(f, "utf8");
-  expect(Buffer.byteLength(kept)).toBeLessThanOrEqual(AGENT_MEMORY_KEEP);
+  expect(kept.length).toBeLessThanOrEqual(AGENT_MEMORY_KEEP);
   expect(kept).toContain("## standing rule\nkeep me"); // non-entry lines stay
   expect(kept).toContain("- curated rule without a remember() tag (T-1)\n"); // a hand-written rule is not a lesson
   expect(kept).toContain("- newest lesson _(T-9");
@@ -904,8 +928,29 @@ test("agent memory over budget moves its oldest entries verbatim to a dated arch
   // under budget: untouched
   writeFileSync(f, "# small\n\n- one\n");
   remember("archive-test", ["two"], "T-10");
-  expect(Buffer.byteLength(readFileSync(f, "utf8"))).toBeLessThan(AGENT_MEMORY_BUDGET);
+  expect(readFileSync(f, "utf8").length).toBeLessThan(AGENT_MEMORY_BUDGET);
   expect(readFileSync(f, "utf8")).toContain("- one\n- two");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("CJK memory is measured in characters, the unit of the prompt tail", async () => {
+  const { remember, P } = await import("../src/core");
+  const dir = P("agents", "archive-cjk-test");
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const f = join(dir, "memory.md");
+  // 250 entries ≈ 6.5k characters but ≈ 11 KB of UTF-8: over a byte budget, under the 8000-character prompt tail
+  const entries = Array.from({ length: 250 }, (_, i) => `- 经验 ${i} ${"字".repeat(6)} _(T-${i})_`);
+  const text = `# archive-cjk-test memory\n\n${entries.join("\n")}\n`;
+  expect(text.length).toBeLessThan(7500);
+  expect(Buffer.byteLength(text)).toBeGreaterThan(9000);
+  writeFileSync(f, text);
+  remember("archive-cjk-test", ["newest"], "T-1");
+  const kept = readFileSync(f, "utf8");
+  expect(kept.length).toBeLessThanOrEqual(8000); // still fits readTail(…, 8000) whole
+  expect(kept).toContain(entries[0]); // nothing moved: the bytes are irrelevant to the prompt
+  expect(kept).toContain("- newest _(T-1");
+  expect(readdirSync(dir).filter((n) => n.startsWith("memory-archive-"))).toHaveLength(0);
   rmSync(dir, { recursive: true, force: true });
 });
 

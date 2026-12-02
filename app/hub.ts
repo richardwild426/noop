@@ -1,3 +1,4 @@
+import type { Brief } from "./briefing";
 // noop: the server's shapes and the pure logic of the timeline (no UI, no I/O), shared by App.tsx and the tests.
 import { L } from "./i18n";
 import { isWaiting } from "./badge";
@@ -17,6 +18,8 @@ export type HubEvent = {
   thread?: boolean;
   /** Said in a channel (its slug): shown there only, never in the main chat. */
   channel?: string;
+  /** In the Briefing (app/briefing.ts): why this conclusion is worth reading. */
+  brief?: Brief;
   options?: string[];
   attachments?: string[];
 };
@@ -447,7 +450,13 @@ export function firstUnread(events: HubEvent[], seenTs: string | null): string |
 
 export type DataFile = { path: string; size: number; updated?: string; version?: number };
 export type RuleItem = { path: string; title: string; detail: string };
-export type RuleGroup = { key: string; title: string; hint: string; items: RuleItem[] };
+/** `older` is history (archived memory, older precedents): folded under one row so the files in force stay on screen. */
+export type RuleGroup = { key: string; title: string; hint: string; items: RuleItem[]; older: RuleItem[] };
+
+/** Precedents shown before the fold; the rest (hundreds of closed cards) open on demand. */
+export const RECENT_PRECEDENTS = 20;
+/** Archived memory: superseded entries moved out verbatim (memory/archive/, principles-archive-*.md). Never inlined into prompts. */
+const isArchived = (path: string) => /archive/i.test(path);
 
 /** The prefixes listed, in the order shown. */
 export const RULE_PREFIXES = ["policies/", "memory/", "agents/", "decisions/closed/"] as const;
@@ -463,11 +472,14 @@ export function groupRules(lists: Record<string, DataFile[]>): RuleGroup[] {
     .map((f) => f.path.match(/^agents\/([^/]+)\/(profile|memory)\.md$/i))
     .filter((m): m is RegExpMatchArray => !!m)
     .map((m) => ({ path: m[0], title: `${m[1]} · ${m[2].toLowerCase() === "profile" ? L("Profile", "档案") : L("Memory", "记忆")}`, detail: day(lists["agents/"]!.find((f) => f.path === m[0])!) }));
+  const memory = md("memory/").map((f) => plain(f, f.path.slice("memory/".length).replace(/\.md$/i, "")));
+  const newest = (a: DataFile, b: DataFile) => ((b.updated ?? "") < (a.updated ?? "") ? -1 : (b.updated ?? "") > (a.updated ?? "") ? 1 : a.path < b.path ? 1 : -1);
+  const decisions = [...md("decisions/closed/")].sort(newest).map((f) => plain(f));
   return [
-    { key: "policies", title: L("Rules", "规则"), hint: L("Rules the whole team follows, including the ones you set for each project.", "全队遵守的规则，包括你为各项目定的规则。"), items: md("policies/").map((f) => plain(f, f.path.slice("policies/".length).replace(/\.md$/i, ""))) },
-    { key: "memory", title: L("My preferences", "我的偏好"), hint: L("Your preferences, principles and lessons the team has noted.", "团队记下的你的偏好、原则和教训。"), items: md("memory/").map((f) => plain(f, f.path.slice("memory/".length).replace(/\.md$/i, ""))) },
-    { key: "agents", title: "Agents", hint: L("Each member's profile and memory.", "每个成员的档案和记忆。"), items: agents },
-    { key: "decisions", title: L("Precedents", "决策先例"), hint: L("Settled decisions; similar questions follow them.", "已经拍板的决策，之后同类问题照此处理。"), items: md("decisions/closed/").map((f) => plain(f)).sort((a, b) => (a.title < b.title ? 1 : -1)) },
+    { key: "policies", title: L("Rules", "规则"), hint: L("Rules the whole team follows, including the ones you set for each project.", "全队遵守的规则，包括你为各项目定的规则。"), items: md("policies/").map((f) => plain(f, f.path.slice("policies/".length).replace(/\.md$/i, ""))), older: [] },
+    { key: "memory", title: L("My preferences", "我的偏好"), hint: L("Your preferences, principles and lessons the team has noted. Archives hold superseded entries.", "团队记下的你的偏好、原则和教训。归档里是被替换的旧条目。"), items: memory.filter((it) => !isArchived(it.path)), older: memory.filter((it) => isArchived(it.path)) },
+    { key: "agents", title: "Agents", hint: L("Each member's profile and memory.", "每个成员的档案和记忆。"), items: agents, older: [] },
+    { key: "decisions", title: L("Precedents", "决策先例"), hint: L("Settled decisions, newest first; similar questions follow them.", "已经拍板的决策，最新的在前，之后同类问题照此处理。"), items: decisions.slice(0, RECENT_PRECEDENTS), older: decisions.slice(RECENT_PRECEDENTS) },
   ];
 }
 

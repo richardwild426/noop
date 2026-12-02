@@ -248,3 +248,19 @@ test("list_routines: a change made in settings wins over config.toml, as it does
   const rows = listRoutines({ read: (p: string) => (files[p] === undefined ? undefined : { text: files[p] }) } as any);
   expect(rows.map((r) => [r.name, r.enabled, r.every])).toEqual([["macos-check", false, "1d"], ["nightly", true, "2h"]]);
 });
+
+test("a reply on an answered card tells the brain it is new work, not a second answer (T-12417)", () => {
+  put("decisions/closed/D-0165.md", "---\nid: D-0165\ntask: T-0405\nquestion: NSH #3822 怎么处理？\nanswer: B\n---\n## Context\nctx\n");
+  const c = context(store().st, { text: "我仍不能接受，快捷键应该始终保持英文", replyTo: "D-0165" });
+  expect(c).toContain("reply to decision card D-0165 (task T-0405");
+  expect(c).toContain("already answered (B). It is not a new answer to that card");
+  expect(c).toContain("amend_task T-0405");
+  expect(c).toContain("Never leave it without a task or a reply.");
+  rmSync(join(DATA, "decisions/closed/D-0165.md"));
+});
+
+test("only a bare acknowledgement may end without a reply or a task", async () => {
+  const { isAck } = await import("../src/brain");
+  for (const t of ["ok", "好的", "谢谢！", "收到", "👍", "  "]) expect(isAck(t)).toBe(true);
+  for (const t of ["不行", "我仍不能接受，快捷键应该始终保持英文", "D-0165 换成 A", "ok 但是标题要改"]) expect(isAck(t)).toBe(false);
+});

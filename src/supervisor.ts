@@ -124,6 +124,23 @@ export function standingAnswer(cause: string, cards: Meta[]): Meta | undefined {
     .sort((a, b) => (a.answered ?? "").localeCompare(b.answered ?? "")).at(-1);
 }
 
+/** A stall card the owner never answers is re-asked by every sweep: by 2026-11-30 the hub had 178 open `slow:` cards
+ *  holding 493 blocked tasks and 0 answers in 26 days. Fold the open cards of one cause into the newest of them, so the
+ *  open list stops growing one card per sweep and one answer resumes every task parked behind it. Pure: unit-tested. */
+export function mergeOpenCards(open: Meta[]): { keep: Meta; drop: Meta[]; tasks: string[] }[] {
+  const byCause = new Map<string, Meta[]>();
+  for (const c of open) if (c.supervisor_cause && c.answer === undefined) byCause.set(c.supervisor_cause, [...(byCause.get(c.supervisor_cause) ?? []), c]);
+  const out: { keep: Meta; drop: Meta[]; tasks: string[] }[] = [];
+  for (const cs of byCause.values()) {
+    if (cs.length < 2) continue;
+    const sorted = [...cs].sort((a, b) => (a.created ?? "").localeCompare(b.created ?? "") || (a.id ?? "").localeCompare(b.id ?? ""));
+    const keep = sorted[sorted.length - 1];
+    const tasks = [...new Set(cs.flatMap((c) => (c.tasks ?? c.task ?? "").split(",")).filter(Boolean))];
+    out.push({ keep, drop: cs.filter((c) => c.id !== keep.id), tasks });
+  }
+  return out;
+}
+
 const CAUSE_LABEL = (c: string) =>
   c === "platform:os:macos" ? L("macOS tasks not advancing", "macOS 任务推不动") : c === "platform:os:windows" ? L("Windows tasks not advancing", "Windows 任务推不动")
     : c.startsWith("host:") ? L(`host ${c.slice(5)} unavailable`, `主机 ${c.slice(5)} 不可用`) : c === "no-wait" ? L("no wait condition recorded", "没有记录等待条件") : c.startsWith("slow:") ? L(`long run on ${c.slice(5)}`, `${c.slice(5)} 上的长时间运行`) : c;
@@ -285,6 +302,28 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
   for (const x of sweepPlatform(tasks, verdicts)) verdicts.push(x);
   const cards = (["open", "closed"] as const).flatMap((f) => list(P("decisions", f)).map((p) => readDoc(p).meta));
   const byId = new Map(tasks.map((x) => [x.meta.id, x]));
+  for (const m of mergeOpenCards(cards)) { // one stall card per cause, not one per sweep
+    const dropped = new Set(m.drop.map((c) => c.id));
+    // move every task parked on a dropped card onto the keeper first: a closed card answers its tasks, and a blocked
+    // task still pointing at it would resume on the next sweep (classify: `answered:<id>`)
+    for (const p of list(P("tasks", "blocked"), /^T-.*\.md$/)) {
+      const { meta, body } = readDoc(p);
+      if (!meta.decision || !dropped.has(meta.decision)) continue;
+      writeDoc(p, { ...meta, decision: m.keep.id }, body ?? "");
+    }
+    for (const c of m.drop) {
+      const cp = P("decisions", "open", `${c.id}.md`);
+      writeDoc(P("decisions", "closed", `${c.id}.md`),
+        { ...c, answer: "superseded (duplicate stall card)", answered_by: "system", answered: now(), superseded_by: m.keep.id },
+        `${readDoc(cp).body ?? ""}\n## Answer (system)\nsuperseded (duplicate): the same ${CAUSE_LABEL(m.keep.supervisor_cause ?? "")} question stays open as ${m.keep.id}; one answer covers every task parked behind it.\n`);
+      unlinkSync(cp);
+    }
+    const kp = P("decisions", "open", `${m.keep.id}.md`);
+    writeDoc(kp, { ...m.keep, tasks: m.tasks.join(",") }, readDoc(kp).body ?? "");
+    journal(host, L(`🧭 supervisor: merged ${m.drop.length + 1} ${CAUSE_LABEL(m.keep.supervisor_cause ?? "")} cards into ${m.keep.id} (${m.tasks.length} tasks)`, `🧭 supervisor: ${CAUSE_LABEL(m.keep.supervisor_cause ?? "")} 的 ${m.drop.length + 1} 张卡合并进 ${m.keep.id}（${m.tasks.length} 个任务）`));
+  }
+  const openByCause = new Map<string, Meta>();
+  for (const p of list(P("decisions", "open"), /^D-.*\.md$/)) { const mm = readDoc(p).meta; if (mm.supervisor_cause && mm.answer === undefined) openByCause.set(mm.supervisor_cause, mm); }
   for (const [cause, vs] of groupByCause(verdicts)) {
     const fresh = alreadyAsked(cause, vs.map((x) => x.id), cards);
     if (!fresh.length) continue;
@@ -298,6 +337,20 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
         unlinkSync(x.path);
         journal(host, L(`🧭 supervisor: ${id} ${CAUSE_LABEL(cause)}, applied ${prec.id} instead of a new card`, `🧭 supervisor: ${id} ${CAUSE_LABEL(cause)}，按 ${prec.id} 处理，不再发卡`)); counts.resume++;
       }
+      continue;
+    }
+    const openCard = openByCause.get(cause);
+    if (openCard) { // the cause's card is already waiting for the owner: add these tasks to it, never a second card
+      const all = [...new Set([...(openCard.tasks ?? openCard.task ?? "").split(","), ...fresh])].filter(Boolean);
+      for (const id of fresh) {
+        const x = byId.get(id)!;
+        writeDoc(P("tasks", "blocked", `${id}.md`), { ...x.meta, status: "needs_decision", decision: openCard.id, wake_at: undefined }, x.body ?? "");
+        if (x.folder === "waiting") unlinkSync(x.path);
+      }
+      const cp = P("decisions", "open", `${openCard.id}.md`);
+      writeDoc(cp, { ...openCard, tasks: all.join(",") }, readDoc(cp).body ?? "");
+      openCard.tasks = all.join(",");
+      journal(host, L(`🧭 supervisor: ${CAUSE_LABEL(cause)} → ${openCard.id} (+${fresh.join(", ")}, card already open)`, `🧭 supervisor: ${CAUSE_LABEL(cause)} → ${openCard.id}（新增 ${fresh.join("、")}，沿用未答的卡）`));
       continue;
     }
     const items = fresh.map((id) => ({ id, title: byId.get(id)!.meta.title, reasons: vs.find((x) => x.id === id)!.reasons }));

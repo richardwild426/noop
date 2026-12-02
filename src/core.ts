@@ -546,27 +546,28 @@ export function remember(agent: string, lessons: string[] | undefined, source: s
 
 /** An agent's memory.md reaches its prompt through readTail(…, 8000) in runner.ts, so a longer file loses its oldest
  *  lessons without a trace. It used to be trimmed by hand on every evolve run: lead and rust-maintainer grew by 30–70 KB
- *  a day (T-10957, T-11568, T-11791). Over AGENT_MEMORY_BUDGET bytes (bytes, not characters: CJK lessons are 3 bytes
- *  each) the oldest lessons move verbatim to memory-archive-<date>[-n].md next to it until the file is back under
- *  AGENT_MEMORY_KEEP; headings and any other lines stay. A lesson is a "- " line ending in the " _(source, date)_" tag
- *  remember() adds: a hand-curated "- " rule (an architect's consolidated standing rules, usually at the top and so the
- *  oldest) is not one, so it is not the first thing to go. Archive files hold < 150 lines each, like the hand-made ones. */
+ *  a day (T-10957, T-11568, T-11791). Over AGENT_MEMORY_BUDGET characters — the unit the 8000-character prompt tail
+ *  counts in; bytes would archive a CJK file at a third of the room the prompt has (a 7500-byte Chinese memory is only
+ *  ~2500 characters, so the agent would see 2500 of its 8000) — the oldest "- " entries move verbatim to
+ *  memory-archive-<date>[-n].md next to it until the file is back under AGENT_MEMORY_KEEP; headings and any other lines
+ *  stay. A lesson is a "- " line ending in the " _(source, date)_" tag remember() adds: a hand-curated "- " rule (an
+ *  architect's consolidated standing rules, usually at the top and so the oldest) is not one, so it is not the first
+ *  thing to go. Archive files hold < 150 lines each, like the hand-made ones. */
 export const AGENT_MEMORY_BUDGET = 7500;
 export const AGENT_MEMORY_KEEP = 6000;
 const ARCHIVE_LINES = 140;
 const isLesson = (line: string) => line.startsWith("- ") && /_\([^()]*\)_\s*$/.test(line);
 
 export function archiveAgentMemory(f: string, source: string): string[] {
-  const bytes = (s: string) => Buffer.byteLength(s);
   const text = readFileSync(f, "utf8");
-  if (bytes(text) <= AGENT_MEMORY_BUDGET) return [];
+  if (text.length <= AGENT_MEMORY_BUDGET) return [];
   const lines = text.split("\n");
   const moved = new Set<number>();
-  let size = bytes(text);
+  let size = text.length;
   for (let i = 0; i < lines.length && size > AGENT_MEMORY_KEEP; i++) {
     if (!isLesson(lines[i])) continue;
     moved.add(i);
-    size -= bytes(lines[i]) + 1;
+    size -= lines[i].length + 1;
   }
   if (!moved.size) return [];
   const old = lines.filter((_, i) => moved.has(i));
@@ -677,4 +678,16 @@ export function agentName(agent: string): string {
   const p = P("agents", agent, "profile.md");
   const m = existsSync(p) ? readFileSync(p, "utf8").match(/^Name:\s*(.+)$/m) : null;
   return m ? m[1].trim() : agent;
+}
+
+/** A prompt as a child's stdin, through a private file rather than a pipe. Bun writes a `Blob` stdin from the event
+ *  loop, so a daemon busy in synchronous work (a sync scan of the data folder) leaves the pipe empty, and Claude's
+ *  `-p` gives up after 3s without stdin ("Input must be provided ..."). A file is readable at once. Bun opens it during
+ *  `spawn`, so call `done()` right after spawning: the child keeps its descriptor, the path disappears. */
+export function promptStdin(text: string): { stdin: ReturnType<typeof Bun.file>; done: () => void } {
+  const dir = join(HOME_DIR, "run");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = join(dir, `prompt-${crypto.randomUUID()}.txt`);
+  writeFileSync(file, text, { mode: 0o600 });
+  return { stdin: Bun.file(file), done: () => { try { rmSync(file, { force: true }); } catch {} } };
 }

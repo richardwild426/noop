@@ -12,7 +12,7 @@ import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import { DATA, HOME_DIR, L, P, loadConfig, _commitPush, _pull, journal, localTimeZone, locked, memberServiceFields, now, readDoc, today, writeDoc } from "./core";
-import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecisions, listRoutines, listTasks, similarOpenTasks, editMemoryEntry, runTool, toolsFor, writeOp } from "../cloud/src/tools";
+import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecisions, parseDoc, listRoutines, listTasks, similarOpenTasks, editMemoryEntry, runTool, toolsFor, writeOp } from "../cloud/src/tools";
 
 // ---------------------------------------------------------------- the local tool store (the data repo on this machine)
 
@@ -336,9 +336,22 @@ export function context(st: ToolStore, m: BrainIn): string {
     ids.length ? `Tasks mentioned in the channel: ${ids.join(", ")}` : "",
     `The channel just before (oldest first):\n${(m.chat ?? []).join("\n") || "(empty)"}`,
     m.channel ? `The owner wrote this inside the channel #${m.channel.name} (\`${m.channel.slug}\`), goal: ${m.channel.goal || "(none)"}. Read it in that context; the conversation above is this channel's. Your reply and any task you create belong to this channel (it is added to the task's channels automatically).` : "",
-    m.replyTo ? `The owner wrote this as a reply to the team's message about ${m.replyTo}.` : "",
+    m.replyTo ? replyNote(st, m.replyTo) : "",
     `The owner's message:\n${m.text.slice(0, 4000)}`,
   ].filter(Boolean).join("\n\n");
+}
+
+/** What the owner replied to. A decision card that is already answered is not being answered again: the message is a
+ *  new request or a correction about that card's work, and the brain must act on it (it used to vanish, T-12417). */
+function replyNote(st: ToolStore, ref: string): string {
+  const card = /^D-/.test(ref) ? (st.read(`decisions/closed/${ref}.md`) ?? st.read(`decisions/open/${ref}.md`)) : null;
+  if (!card) return `The owner wrote this as a reply to the team's message about ${ref}.`;
+  const meta = parseDoc(card.text).meta;
+  if (!meta.answer) return `The owner wrote this as a reply to decision card ${ref} (task ${meta.task ?? "?"}: "${meta.question ?? ""}").`;
+  return `The owner wrote this as a reply to decision card ${ref} (task ${meta.task ?? "?"}: "${meta.question ?? ""}"), which was ` +
+    `already answered (${meta.answer}). It is not a new answer to that card. If it corrects or continues that task's work, ` +
+    `amend_task ${meta.task ?? "it"}; if it is about something else (the owner may have replied on the wrong card), create_task. ` +
+    `Never leave it without a task or a reply.`;
 }
 
 /** `{"calls": [...], "reply": "..."}` from the model's text (tolerates a code fence or prose around it). */
@@ -420,6 +433,11 @@ export function duplicate(st: ToolStore, op: WriteOp): string | undefined {
     `Only if it is clearly separate work, call create_task again with new_work: true.`;
 }
 
+/** A bare acknowledgement the brain may leave without a reply or a task. Anything else that ends with neither is a
+ *  lost request (T-12417), so the daemon hands it to the lead instead. */
+export const isAck = (text: string) =>
+  /^(ok|okay|k|thx|thanks|thank you|got it|cool|nice|好|好的|好滴|嗯|嗯嗯|哦|行|可以|收到|知道了|谢谢|多谢|辛苦了?|👍|🙏)?[\s!！。.~～,，]*$/i.test(text.trim());
+
 /** Latency log (one JSON line per message): ~/.noop/brain.jsonl, local to this machine. */
 /** The chat model cannot answer (CLI missing or logged out, quota, timeout), so nothing can tell what a message is about.
  *  It is not guessed from recency ("the task the team spoke about last"): that silently reopened finished cards the message
@@ -432,10 +450,12 @@ export async function routeWithoutModel(st: ToolStore, o: { text: string; reply?
     const r = await st.act({ tool: "amend_task", id: o.reply, text: o.text });
     if (r.ok) return { ok: true, id: o.reply, amended: true, why, note: L(`The chat assistant is unavailable right now, so I added this to ${o.reply}.`, `聊天助手暂时不可用，已把这句话追加到 ${o.reply}。`) };
   }
-  const details = `The chat assistant was unavailable (${why}), so nothing triaged this message. Read the channel before it: if it continues an existing task, answer there; otherwise handle it as a new request.`;
+  const silent = /no answer/.test(why); // the model answered, but with neither a reply nor any work
+  const details = `${silent ? "The chat assistant ended without a reply or a task" : `The chat assistant was unavailable (${why})`}, so nothing triaged this message. Read the channel before it: if it continues an existing task, answer there; otherwise handle it as a new request.`;
   const r = await st.act({ tool: "create_task", title: o.text.split("\n")[0].slice(0, 80), details });
   const id = typeof r.id === "string" ? r.id : undefined;
   if (!r.ok) return { ok: false, amended: false, why, note: L("The chat assistant is unavailable and this message could not be saved as a task; please send it again.", "聊天助手暂时不可用，这句话没能保存成任务，请再发一次。") };
+  if (silent) return { ok: true, id, amended: false, why, note: L(`The chat assistant did not act on this, so I handed it to the lead as ${id}.`, `聊天助手没有处理这句话，已交总负责人 ${id}。`) };
   return { ok: true, id, amended: false, why, note: L(`The chat assistant is unavailable right now, so I handed this to the lead as ${id}.`, `聊天助手暂时不可用，已交总负责人 ${id}。`) };
 }
 

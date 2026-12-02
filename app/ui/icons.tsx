@@ -21,6 +21,7 @@ import {
   Maximize2,
   Menu,
   MessageCircle,
+  Newspaper,
   Mic,
   Minimize2,
   Minus,
@@ -92,6 +93,7 @@ const ICONS = {
   "zoom-out": ZoomOut,
   "maximize": Maximize2,
   "minimize": Minimize2,
+  "briefing": Newspaper,
   "github": GITHUB,
 } satisfies Record<string, string>;
 
