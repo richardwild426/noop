@@ -19,7 +19,10 @@
         "description": "The machine token your computers use to connect. Use a long random string, for example the output of `openssl rand -hex 32`, and keep it: the primary machine needs it."
       },
       "HUB_OWNER_EMAIL": {
-        "description": "Your email address. Only this address can sign in."
+        "description": "The owner's sign-in address. On Workers Free, verify this address as a destination in Cloudflare Email Service so it can receive login codes."
+      },
+      "HUB_MAIL_FROM": {
+        "description": "The sender for Noop login codes. Enter a plain email address on a domain or subdomain you have enabled for Cloudflare Email Sending, such as noop@notify.example.com."
       }
     }
   }

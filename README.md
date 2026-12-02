@@ -27,12 +27,13 @@ You'll be asked to log in to your Cloudflare account once (the free plan is enou
 
 ### Or deploy to Cloudflare with one click
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/huacnlee/noop/tree/main/deploy/cloudflare)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/richardwild426/noop/tree/main/deploy/cloudflare)
 
-Prefer the Cloudflare dashboard to logging in from a terminal (for example on a headless server)? The button copies a small template to your GitHub and deploys the Noop Worker, with the web client, to your own account. When it asks, enter:
+The button copies this fork's email-login template to your GitHub account and deploys the Noop Worker and web client. Enable a sending domain or subdomain in Cloudflare Email Sending, then enter these three values in the deployment form.
 
 - `HUB_TOKEN`: a long random string, for example from `openssl rand -hex 32`. Keep it, the primary needs it.
-- `HUB_OWNER_EMAIL`: your email address. Only this address can sign in.
+- `HUB_OWNER_EMAIL` is the owner's sign-in address. On Workers Free, verify it as a destination address in Cloudflare Email Service.
+- `HUB_MAIL_FROM` is the address that sends login codes, such as `noop@notify.example.com`. Use your own enabled sending domain.
 
 Then connect the primary with your Worker address and that token:
 
@@ -40,7 +41,7 @@ Then connect the primary with your Worker address and that token:
 curl -fsSL https://huacnlee.github.io/noop/install.sh | bash -s -- --primary https://noop.<you>.workers.dev --token <HUB_TOKEN>
 ```
 
-The button deploys the latest release. To update the Worker later, retry the latest build of the Worker in the Cloudflare dashboard, or run `bunx wrangler login` once on the primary so it redeploys the Worker on each update. Email login codes also need a sender: see [deploy/cloudflare](deploy/cloudflare/README.md#email-login-codes).
+Before the first sign-in, run `noop 2fa setup` on the primary and confirm the authenticator code. The button deploys the latest upstream Noop release by default. For SMTP, codes from the primary, or a pinned release, see the [deployment guide](deploy/cloudflare/README.md).
 
 On macOS, install from a terminal in your logged-in desktop session. Noop starts at login using a launchd agent and prevents idle sleep while running. Keep the primary Mac logged in and awake; sleep, logout or closing the lid pauses scheduling and chat processing until it returns. The same `--primary` command works on both platforms.
 

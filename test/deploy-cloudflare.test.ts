@@ -24,13 +24,22 @@ test("the Deploy to Cloudflare template deploys the same Worker as `noop cloud d
   expect(button.send_email).toEqual(cli.send_email);
 });
 
-test("the template asks for the secrets a fresh Worker needs", () => {
+test("the one-click form asks for the machine token, recipient and sender without preset values", () => {
   const vars = readFileSync(join(root, "deploy", "cloudflare", ".dev.vars.example"), "utf8");
-  expect(vars).toContain("HUB_TOKEN=");
-  expect(vars).toContain("HUB_OWNER_EMAIL=");
+  const fields = ["HUB_TOKEN", "HUB_OWNER_EMAIL", "HUB_MAIL_FROM"];
+  expect(vars.trim().split(/\r?\n/).sort()).toEqual(fields.map((field) => field + "=").sort());
   const pkg = JSON.parse(readFileSync(join(root, "deploy", "cloudflare", "package.json"), "utf8"));
   expect(pkg.scripts.build).toBe("node build.mjs");
-  expect(Object.keys(pkg.cloudflare.bindings)).toEqual(["HUB_TOKEN", "HUB_OWNER_EMAIL"]);
+  expect(Object.keys(pkg.cloudflare.bindings).sort()).toEqual([...fields].sort());
+  for (const field of fields) expect(pkg.cloudflare.bindings[field].description.trim().length).toBeGreaterThan(0);
+});
+
+test("both README deploy buttons open the fork's email-login template", () => {
+  const buttonUrl = "https://deploy.workers.cloudflare.com/?url=https://github.com/richardwild426/noop/tree/main/deploy/cloudflare";
+  for (const file of ["README.md", "deploy/cloudflare/README.md"]) {
+    const readme = readFileSync(join(root, file), "utf8");
+    expect(readme).toContain(`[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](${buttonUrl})`);
+  }
 });
 
 test("a primary adopts a button-deployed Worker by its address and token", () => {

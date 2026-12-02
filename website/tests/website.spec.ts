@@ -101,6 +101,21 @@ test('language menu handles keyboard selection, escape and outside click', async
   await expect(page.getByRole('menu')).toHaveCount(0);
 });
 
+test('one-click deploy links to the fork template and explains the settings in both languages', async ({ page }) => {
+  const template = 'https://github.com/richardwild426/noop/tree/main/deploy/cloudflare';
+  for (const [route, tab, deploy, source] of [
+    ['./', 'One-click deploy', 'Deploy to Cloudflare', 'What it deploys'],
+    ['./zh-CN/', '一键部署', '部署到 Cloudflare', '部署了什么'],
+  ]) {
+    await page.goto(route);
+    await page.getByRole('tab', { name: tab }).click();
+    const panel = page.getByRole('tabpanel');
+    await expect(panel.getByRole('link', { name: deploy })).toHaveAttribute('href', `https://deploy.workers.cloudflare.com/?url=${template}`);
+    await expect(panel.getByRole('link', { name: source })).toHaveAttribute('href', template);
+    await expect(panel).toContainText(/HUB_TOKEN.*HUB_OWNER_EMAIL.*HUB_MAIL_FROM/);
+  }
+});
+
 test('tabs switch with mouse and keyboard and copy the chosen command', async ({ page, context }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.goto('./');
@@ -111,7 +126,6 @@ test('tabs switch with mouse and keyboard and copy the chosen command', async ({
   await first.focus();
   await page.keyboard.press('ArrowRight');
   await expect(page.getByRole('tab', { name: 'One-click deploy', exact: true })).toBeFocused();
-  await expect(page.getByRole('tabpanel').getByRole('link', { name: 'Deploy to Cloudflare' })).toHaveAttribute('href', 'https://deploy.workers.cloudflare.com/?url=https://github.com/huacnlee/noop/tree/main/deploy/cloudflare');
   await page.locator('[data-copy="command-cloudflare-0"]').click();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`curl -fsSL ${site}/install.sh | bash -s -- --primary https://noop.<you>.workers.dev --token <HUB_TOKEN>`);
   await page.keyboard.press('Tab');

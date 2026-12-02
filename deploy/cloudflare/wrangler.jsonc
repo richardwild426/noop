@@ -16,7 +16,6 @@
     "bindings": [{ "name": "HUB", "class_name": "Hub" }]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
-  // Login codes by email without SMTP: turn on Email Routing for one of your domains, verify your address,
-  // then add the HUB_MAIL_FROM secret (an address on that domain).
+  // The template collects HUB_MAIL_FROM. Its domain or subdomain must be enabled for Email Sending.
   "send_email": [{ "name": "EMAIL" }]
 }
