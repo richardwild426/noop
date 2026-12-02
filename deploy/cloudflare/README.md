@@ -24,6 +24,16 @@ The build uses the latest `richardwild426/noop` release. The Worker source and w
 
 Use the same fork installer on each additional macOS or Linux machine that will run custom models. Pass the Worker URL as its only argument to join the fleet.
 
+### Invalid repository URL
+
+Open **Deploy to Cloudflare** above to start the wizard. If it reports *Invalid repository URL*, open [GitHub's template directory listing](https://api.github.com/repos/richardwild426/noop/contents/deploy/cloudflare). If GitHub reports an API rate limit, retry the button after the limit resets.
+
+You can also connect a fork you own through the [Workers Builds GitHub integration](https://developers.cloudflare.com/workers/ci-cd/builds/#connect-a-new-worker).
+
+1. In **Workers & Pages → Create application → GitHub**, authorize GitHub access and select your fork from the repository list.
+2. Use Worker name `noop`, production branch `main`, root directory `deploy/cloudflare`, build command `npm run build`, and deploy command `npm run deploy`.
+3. After deployment, open the Worker's **Settings → Variables and Secrets**. Add `HUB_TOKEN`, `HUB_OWNER_EMAIL`, and `HUB_MAIL_FROM` as runtime secrets and apply the changes. Then connect the primary and set up 2FA as in steps 4–5 above.
+
 ### Existing upstream installations
 
 The fork installer recognizes a checkout from `huacnlee/noop` and stops before updating it. To migrate, run `noop stop`, move the application checkout printed by the installer to a new backup path, and rerun the fork installer. Keep the rest of your Noop home directory, including data and machine settings, in place. The backup retains your old checkout and any local changes.
