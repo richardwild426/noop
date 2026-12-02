@@ -102,8 +102,8 @@ test('language menu handles keyboard selection, escape and outside click', async
   await expect(page.getByRole('menu')).toHaveCount(0);
 });
 
-test('one-click deploy links to the fork template and explains the settings in both languages', async ({ page }) => {
-  const template = 'https://github.com/richardwild426/noop/tree/main/deploy/cloudflare';
+test('one-click deploy opens Cloudflare with the fork root and explains the settings in both languages', async ({ page }) => {
+  const template = 'https://github.com/richardwild426/noop';
   for (const [route, tab, deploy, source] of [
     ['./', 'One-click deploy', 'Deploy to Cloudflare', 'View template on GitHub'],
     ['./zh-CN/', '一键部署', '部署到 Cloudflare', '在 GitHub 查看模板'],

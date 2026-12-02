@@ -27,11 +27,11 @@ You'll be asked to log in to your Cloudflare account once (the free plan is enou
 
 ### Or deploy to Cloudflare with one click
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/richardwild426/noop/tree/main/deploy/cloudflare)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/richardwild426/noop)
 
-If the dashboard shows **Invalid repository URL**, you can [connect your fork through GitHub](deploy/cloudflare/README.md#invalid-repository-url).
+If Cloudflare asks for a **Git repository URL**, enter `https://github.com/richardwild426/noop` and select **Continue**. If the dashboard shows **Invalid repository URL**, you can [connect your fork through GitHub](deploy/cloudflare/README.md#invalid-repository-url).
 
-The button copies the deployment template to your GitHub account and deploys the Worker and web client from the latest `richardwild426/noop` release. This fork supports custom model URLs and API keys. Enable a sending domain or subdomain in Cloudflare Email Sending, then enter these three values in the deployment form.
+The button copies the fork into a new repository in your GitHub account and deploys the Worker and web client from the latest `richardwild426/noop` release. This fork supports custom model URLs and API keys. Enable a sending domain or subdomain in Cloudflare Email Sending, then enter these three values in the deployment form.
 
 - `HUB_TOKEN`: a long random string, for example from `openssl rand -hex 32`. Keep it, the primary needs it.
 - `HUB_OWNER_EMAIL` is the owner's sign-in address. On Workers Free, verify it as a destination address in Cloudflare Email Service.

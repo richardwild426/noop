@@ -1,6 +1,6 @@
 # Deploy Noop to Cloudflare
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/richardwild426/noop/tree/main/deploy/cloudflare)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/richardwild426/noop)
 
 This template deploys your own Noop Worker: the coordination plane your machines sync through, and the web client you open in a browser. It runs in your Cloudflare account, and the free plan is enough.
 
@@ -9,7 +9,7 @@ The build uses the latest `richardwild426/noop` release. The Worker source and w
 ## Steps
 
 1. Enable your sending domain or subdomain in Cloudflare Email Sending. A dedicated subdomain such as `notify.example.com` lets you keep your existing mail provider on the parent domain. On Workers Free, add the owner's inbox as a destination address in the same Cloudflare account and verify it using the email Cloudflare sends. [Set up a sending subdomain](https://developers.cloudflare.com/email-service/configuration/subdomains/#add-a-subdomain-to-email-sending) · [Verify a destination address](https://developers.cloudflare.com/email-service/configuration/destination-addresses/)
-2. Click the button and choose a name for the new template repository in your GitHub account. Enter the three Worker secrets when prompted.
+2. Click the button. In **Clone a repository**, enter `https://github.com/richardwild426/noop` in **Git repository URL** and select **Continue**. When asked to name the new repository in your GitHub account, choose an available name such as `noop-cloudflare` if you already have a repository named `noop`. Enter the three Worker secrets when prompted.
    - `HUB_TOKEN` is a long random string, for example from `openssl rand -hex 32`. Keep it for connecting your machines.
    - `HUB_OWNER_EMAIL` is the sign-in address that receives login codes.
    - `HUB_MAIL_FROM` is a plain sender address on the enabled sending domain, such as `noop@notify.example.com`.
@@ -26,12 +26,12 @@ Use the same fork installer on each additional macOS or Linux machine that will 
 
 ### Invalid repository URL
 
-Open **Deploy to Cloudflare** above to start the wizard. If it reports *Invalid repository URL*, open [GitHub's template directory listing](https://api.github.com/repos/richardwild426/noop/contents/deploy/cloudflare). If GitHub reports an API rate limit, retry the button after the limit resets.
+Open **Deploy to Cloudflare** above to start the wizard with the repository root URL. If it still reports *Invalid repository URL*, check the [repository metadata on GitHub](https://api.github.com/repos/richardwild426/noop). If GitHub reports an API rate limit, retry the button after the limit resets.
 
 You can also connect a fork you own through the [Workers Builds GitHub integration](https://developers.cloudflare.com/workers/ci-cd/builds/#connect-a-new-worker).
 
 1. In **Workers & Pages → Create application → GitHub**, authorize GitHub access and select your fork from the repository list.
-2. Use Worker name `noop`, production branch `main`, root directory `deploy/cloudflare`, build command `npm run build`, and deploy command `npm run deploy`.
+2. Use Worker name `noop` and production branch `main`. Leave **Root directory** at the repository root. Set the build command to `npm run build` and the deploy command to `npm run deploy`.
 3. After deployment, open the Worker's **Settings → Variables and Secrets**. Add `HUB_TOKEN`, `HUB_OWNER_EMAIL`, and `HUB_MAIL_FROM` as runtime secrets and apply the changes. Then connect the primary and set up 2FA as in steps 4–5 above.
 
 ### Existing upstream installations
@@ -47,6 +47,8 @@ To install this fork using SMTP or codes from the primary, run the fork installe
 The [upstream two-field template](https://deploy.workers.cloudflare.com/?url=https://github.com/huacnlee/noop/tree/main/deploy/cloudflare) deploys upstream Noop and asks for the machine token and owner email.
 
 ## Updates
+
+The standalone template is also available in `deploy/cloudflare`. Builds connected to this folder in the full repository can keep that root directory. For copies created by the older subdirectory button, the template files are already at the root of the new repository.
 
 If you deployed with an older button, your copied template keeps its original build settings. To switch its release source to this fork, set `NOOP_REPO=richardwild426/noop` in Workers Builds and rebuild. If `NOOP_VERSION` is set, choose a release tag from this fork or clear it to follow the latest release.
 
